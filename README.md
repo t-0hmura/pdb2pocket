@@ -19,7 +19,6 @@ It selects residues around a given substrate, applies **biochemically aware trun
 - **Disulfide bridges**: if any selected **CYS/CYX** has an **SG** within ≤ **2.5 Å** of another, the **partner Cys** is auto‑included.
 - **Water handling**: include waters by default; `--include_H2O false` to drop.
 - **Link hydrogens** (`--add_linkH`): carbon‑only link‑H placed along cut‑bond directions at **1.09 Å** (C–H), appended as a contiguous `HETATM` block after a **TER**.
-- Deterministic output (see [Reproducibility](#reproducibility--determinism)).
 
 ## Quick start
 
