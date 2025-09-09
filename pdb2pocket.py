@@ -38,7 +38,8 @@ Command-line usage
     pdb2pocket -i complex.pdb -c substrate.pdb \
         [-o pocket.pdb]
         [-r / --radius 2.6] [--radius_het2het 2.6] \
-        [--include_H2O true|false] [--exclude_backbone true|false]
+        [--include_H2O true|false] [--exclude_backbone true|false] \
+        [-v / --verbose]
 
 Example
     pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb -r 6.0 --radius_het2het 6.0 --include_H2O true --exclude_backbone true
@@ -54,12 +55,14 @@ Options
 -r / --radius       Distance (Å) from any substrate atom for residue inclusion
                     (default: 2.6 Å).
 --radius_het2het    The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. 
-                    Residues are included when this distance is larger than -r. (default: 2.6)
+                    Additional Residues are included when `--radius_het2het` is larger than `--radius`. (default: 2.6)
 --include_H2O       Include crystallographic/explicit waters (default: true).
 --exclude_backbone  Remove all main-chain atoms (N, H, CA, HA, C, O) from every
                     amino-acid residue except the substrate (default: true).
                     **For PRO, the N, CA, and HA* atoms are retained.**
                     If false, only terminal N and C caps are removed.
+-v / --verbose      Enable verbose logging (INFO level). Default logging level is WARNING.
+
 Dependencies
 ------------
 * Python ≥ 3.9
@@ -69,6 +72,7 @@ Dependencies
 
 from __future__ import annotations
 import argparse
+import logging
 from typing import Dict, List, Set, Tuple
 
 from Bio import PDB
@@ -127,12 +131,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-r", "--radius", type=float, default=2.6,
                    help="Residue cut-off in Å from any substrate atom (default: 2.6)")
     p.add_argument("--radius_het2het", type=float, default=2.6,
-                   help="The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. Residues are included when this distance is larger than -r. (default: 2.6)")
+                   help="The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. Additional Residues are included when `--radius_het2het` is larger than `--radius`. (default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
                    help="Include water molecules (default: true)")
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
                    help=("Delete all main-chain atoms from non-substrate residues. "
                          " For PRO, the N, CA, HA, H/H1-3* atoms are retained. (default: true)"))
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="Enable verbose logging (INFO level)")
     return p.parse_args()
 
 
@@ -168,8 +174,13 @@ def find_substrate_residues(complex_struct, substrate_struct) -> List[PDB.Residu
                 matched.append(cand)
                 break
         else:
+            # include chain ID and insertion code for easier debugging
+            chain_id = lig.get_full_id()[2] if len(lig.get_full_id()) > 2 else ""
+            resseq = lig.id[1]
+            icode = lig.id[2] if len(lig.id) > 2 else " "
+            icode_str = "" if icode == " " else icode
             raise ValueError(
-                f"Exact match not found for substrate residue {lig_name} {lig.id[1]}")
+                f"Exact match not found for substrate residue {lig_name} chain {chain_id} {resseq}{icode_str}")
     return matched
 
 
@@ -184,7 +195,6 @@ def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue
     ns = NeighborSearch(list(complex_struct.get_atoms()))
 
     selected_ids: Set[Tuple] = {res.get_full_id() for res in substrate_res_list}
-    within_cutoff: Set[Tuple] = set(selected_ids)
 
     def maybe_add(atom):
         res = atom.get_parent()
@@ -192,7 +202,6 @@ def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue
             return
         fid = res.get_full_id()
         selected_ids.add(fid)
-        within_cutoff.add(fid)
 
     for atom in substrate_atoms:
         for neigh in ns.search(atom.get_coord(), r_as):
@@ -330,12 +339,18 @@ class AS_Select(PDB.Select):
 def pdb2pocket():
     args = parse_args()
 
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        format="%(levelname)s: %(message)s"
+    )
+
     complex_struct = load_structure(args.complex_pdb, "complex")
     substrate_struct = load_structure(args.substrate_pdb, "substrate")
 
     substrate_residues = find_substrate_residues(complex_struct, substrate_struct)
     substrate_ids = {r.get_full_id() for r in substrate_residues}
-    print("[pdb2pocket] Substrate residues matched: resn", [r.id[1] for r in substrate_residues])
+    logging.info("[pdb2pocket] Substrate residues matched: resn %s",
+                 [r.id[1] for r in substrate_residues])
 
     selected_ids = select_residues(complex_struct, substrate_residues,
                                    args.radius, args.radius_het2het,
@@ -345,22 +360,22 @@ def pdb2pocket():
 
     # count raw atoms
     raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
-    print(f"[pdb2pocket] Raw atoms: {raw}")
+    logging.info("[pdb2pocket] Raw atoms: %d", raw)
 
     skip_map = mark_atoms_to_skip(complex_struct, selected_ids, substrate_ids,
-                                 args.exclude_backbone)
+                                  args.exclude_backbone)
 
     kept_atoms = sum(
         1 for fid in selected_ids
         for a in complex_struct[fid[1]][fid[2]].child_dict[fid[3]]
         if a.get_name() not in skip_map.get(fid, set())
     )
-    print(f"[pdb2pocket] Atoms after truncation: {kept_atoms}")
+    logging.info("[pdb2pocket] Atoms after truncation: %d", kept_atoms)
 
     io = PDB.PDBIO()
     io.set_structure(complex_struct)
     io.save(args.output_pdb, AS_Select(selected_ids, skip_map))
-    print(f"[pdb2pocket] Binding-Pocket (Active Site) saved to {args.output_pdb}")
+    logging.info("[pdb2pocket] Binding-Pocket (Active Site) saved to %s", args.output_pdb)
 
 
 if __name__ == "__main__":
