@@ -7,20 +7,12 @@ for example, for studying enzyme catalytic mechanisms.
 
 Key features
 ------------
-* **Substrate identification**  
-  Every residue contained in <substrate_pdb> is matched *exactly* (all atomic
-  coordinates within ±1 × 10⁻³ Å) to residues in <complex_pdb>.  
-  The script aborts if any substrate residue cannot be matched unambiguously.
-
 * **Residue selection around the substrate**  
-  1. Any residue that has *any* atom within **--radius** Å of a substrate atom
+  1. Any residue that has *any* atom within **--radius** Å of a substrate atom  
      is selected.  
-  2. Additionally, hetero-atoms (non-C/H) of any residue that fall within
+  2. Additionally, hetero-atoms (non-C/H) of any residue that fall within  
      **--radius_het2het** Å of a substrate hetero-atom pull in their parent residues.  
-  3. Waters are included only when `--include_H2O true` is given.  
-  4. Sequence neighbors (±1 in residue index) that were pulled in *only* via
-     chain continuity are removed again unless they also satisfy the cut-off
-     criteria above.
+  3. Water molecules are included by default; set `--include_H2O false` to drop them.  
 
 * **Side-chain/backbone truncation rules**  
   * **Isolated residues** (segment length = 1) are trimmed to *pure side-chain*:
@@ -133,12 +125,9 @@ def parse_args() -> argparse.Namespace:
                    metavar="pocket.pdb", type=str, default='pocket.pdb',
                    help="Output PDB file for the extracted Binding-Pocket (Active Site)")
     p.add_argument("-r", "--radius", type=float, default=2.6,
-                   help="Residue cut-off in Å from any substrate atom "
-                        "(default: 2.6)")
+                   help="Residue cut-off in Å from any substrate atom (default: 2.6)")
     p.add_argument("--radius_het2het", type=float, default=2.6,
-                   help="Distance (Å) from substrate hetero-element-atoms to protein hetero-element-atoms for additional residue inclusion. ",
-                        "It has to be larger than -r when using this option. "
-                        "(default: 2.6)")
+                   help="Distance (Å) from substrate hetero-element-atoms to protein hetero-element-atoms for additional residue inclusion. It has to be larger than -r when using this option. (default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
                    help="Include water molecules (default: true)")
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
@@ -213,18 +202,6 @@ def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue
             if neigh.element in ("C", "H"):
                 continue
             maybe_add(neigh)
-
-    # remove sequence neighbors that were pulled in only via chain continuity
-    for lig in substrate_res_list:
-        model, chain, resinfo = lig.get_full_id()[1:4]
-        seq = resinfo[1]
-        chain_ent = complex_struct[model][chain]
-        for off in (-1, 1):
-            nbr = chain_ent.child_dict.get((' ', seq + off, ' '))
-            if nbr:
-                nbr_id = nbr.get_full_id()
-                if nbr_id in selected_ids and nbr_id not in within_cutoff:
-                    selected_ids.remove(nbr_id)
 
     return selected_ids
 
