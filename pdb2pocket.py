@@ -53,8 +53,8 @@ Options
 ~~~~~~~
 -r / --radius       Distance (Å) from any substrate atom for residue inclusion
                     (default: 2.6 Å).
---radius_het2het    Distance (Å) from substrate hetero-element-atoms to protein hetero-element-atoms
-                    for additional residue inclusion. It has to be larger than -r when using this option. (default: 2.6 Å).
+--radius_het2het    The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. 
+                    Residues are included when this distance is larger than -r. (default: 2.6)
 --include_H2O       Include crystallographic/explicit waters (default: true).
 --exclude_backbone  Remove all main-chain atoms (N, H, CA, HA, C, O) from every
                     amino-acid residue except the substrate (default: true).
@@ -98,7 +98,7 @@ AMINO_ACIDS: Set[str] = {
 
 DISULFIDE_CUTOFF = 2.5   # Å Sγ–Sγ
 EXACT_EPS = 1e-3         # Å tolerance for exact match
-WATER_NAMES = {"HOH", "WAT", "TIP3"}
+WATER_NAMES = {"HOH", "WAT", "TIP3", "SOL"}
 
 # ---------------------------------------------------------------------
 #   Helpers
@@ -127,7 +127,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-r", "--radius", type=float, default=2.6,
                    help="Residue cut-off in Å from any substrate atom (default: 2.6)")
     p.add_argument("--radius_het2het", type=float, default=2.6,
-                   help="Distance (Å) from substrate hetero-element-atoms to protein hetero-element-atoms for additional residue inclusion. It has to be larger than -r when using this option. (default: 2.6)")
+                   help="The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. Residues are included when this distance is larger than -r. (default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
                    help="Include water molecules (default: true)")
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
@@ -277,13 +277,13 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
             c_res = structure[model][chain].child_dict[c_id[3]]
 
             # N-terminal cap deletion
-            if n_res.get_resname() != "PRO":
+            if n_res.get_resname() not in {"PRO", "HYP"}:
                 add(n_id, {"N", "H", "H1", "H2", "H3", "HN"})
             # C-terminal cap deletion
             add(c_id, {"C", "O", "OXT"})
 
             # Isolated stretch – remove CA/HA* (except PRO)
-            if single and n_res.get_resname() != "PRO":
+            if single and n_res.get_resname() not in {"PRO", "HYP"}:
                 add(n_id, {"CA", "HA", "HA2", "HA3"})
 
     # ---------------------------------------------------------------------
@@ -298,7 +298,7 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
             if res.get_resname() in WATER_NAMES:
                 continue
             if res.get_resname() in AMINO_ACIDS:
-                if res.get_resname() == "PRO":
+                if res.get_resname() in {"PRO", "HYP"}:
                     to_remove = BACKBONE_ALL - {"N", "CA", "HA", "H", "H1", "H2", "H3"}
                 else:
                     to_remove = BACKBONE_ALL
@@ -340,11 +340,12 @@ def pdb2pocket():
     selected_ids = select_residues(complex_struct, substrate_residues,
                                    args.radius, args.radius_het2het,
                                    args.include_H2O)
+
+    augment_disulfides(complex_struct, selected_ids)
+
     # count raw atoms
     raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
     print(f"[pdb2pocket] Raw atoms: {raw}")
-
-    augment_disulfides(complex_struct, selected_ids)
 
     skip_map = mark_atoms_to_skip(complex_struct, selected_ids, substrate_ids,
                                  args.exclude_backbone)
