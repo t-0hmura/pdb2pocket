@@ -130,21 +130,20 @@ def parse_args() -> argparse.Namespace:
                    help="Substrates PDB file (one or more residues)")
 
     p.add_argument("-o", "--output",  dest="output_pdb",    required=False,
-                   metavar="pocket.pdb",
+                   metavar="pocket.pdb", type=str, default='pocket.pdb',
                    help="Output PDB file for the extracted Binding-Pocket (Active Site)")
     p.add_argument("-r", "--radius", type=float, default=2.6,
                    help="Residue cut-off in Å from any substrate atom "
                         "(default: 2.6)")
     p.add_argument("--radius_het2het", type=float, default=2.6,
-                   help="Hetero-hetero cut-off in Å "
+                   help="Cut-off between Hetero elements of Protein residues and Substrates in Å "
                         "(default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
                    help="Include water molecules (default: true)")
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
-                   help=("Delete all main-chain atoms from non-substrate residues "
-                         "(default: true). For PRO, the N, CA, HA, H/H1-3* atoms are retained."))
+                   help=("Delete all main-chain atoms from non-substrate residues. "
+                         " For PRO, the N, CA, HA, H/H1-3* atoms are retained. (default: true)"))
     return p.parse_args()
-
 
 
 def load_structure(path: str, name: str) -> PDB.Structure.Structure:
@@ -358,7 +357,7 @@ def pdb2pocket():
 
     substrate_residues = find_substrate_residues(complex_struct, substrate_struct)
     substrate_ids = {r.get_full_id() for r in substrate_residues}
-    print("[pdb2pocket] Substrate residues matched:", [r.id[1] for r in substrate_residues])
+    print("[pdb2pocket] Substrate residues matched: resn", [r.id[1] for r in substrate_residues])
 
     selected_ids = select_residues(complex_struct, substrate_residues,
                                    args.radius, args.radius_het2het,
