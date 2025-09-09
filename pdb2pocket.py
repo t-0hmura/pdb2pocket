@@ -55,13 +55,21 @@ Command-line usage
         [--add_linkH true|false]
         [-v / --verbose]
 
+    # -c also accepts residue-ID lists
+    pdb2pocket -i complex.pdb -c '123,124'
+    pdb2pocket -i complex.pdb -c 'A:123,B:456'
+    # (Insertion codes supported as 123A or A:123A)
+
 Example
     pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb -r 6.0 --radius_het2het 6.0 --include_H2O true --exclude_backbone true --add_linkH true
 
 Arguments
 ~~~~~~~~~
 -i / --input  complex_pdb      Protein–substrate complex PDB file (all atoms).
--c / --center substrate_pdb    PDB containing *exactly* the substrate residue(s) of interest.
+-c / --center substrate_spec   Either a PDB containing *exactly* the substrate residue(s),
+                               or a comma/space-separated list of residue IDs:
+                               '123,124' or 'A:123,B:456'. Insertion codes allowed
+                               as '123A' or 'A:123A'.
 -o / --output output_pdb       Path where the trimmed ML-region PDB will be written.
 
 Options
@@ -93,6 +101,8 @@ import logging
 from typing import Dict, List, Set, Tuple
 import io as _io
 import numpy as np
+import os
+import re
 
 from Bio import PDB
 from Bio.PDB import NeighborSearch
@@ -135,14 +145,16 @@ def str2bool(v: str) -> bool:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Extract Binding-Pocket (Active Site) structure around one or more substrate residues from PDB.")
+        description="Extract Binding-Pocket (Active Site) structure around one or more substrate residues from PDB or residue IDs.")
 
     p.add_argument("-i", "--input",   dest="complex_pdb",   required=True,
                    metavar="complex.pdb",
                    help="Protein–substrate complex PDB file")
     p.add_argument("-c", "--center", dest="substrate_pdb", required=True,
-                   metavar="substrate.pdb",
-                   help="Substrates PDB file (one or more residues)")
+                   metavar="substrate.pdb | '123,124' | 'A:123,B:456'",
+                   help=("Substrate spec: (1) PDB path containing the substrate residue(s), "
+                         "or (2) comma/space-separated residue IDs, e.g., '123,124' or 'A:123,B:456'. "
+                         "Insertion codes allowed as '123A' or 'A:123A'."))
 
     p.add_argument("-o", "--output",  dest="output_pdb",    required=False,
                    metavar="pocket.pdb", type=str, default='pocket.pdb',
@@ -204,6 +216,83 @@ def find_substrate_residues(complex_struct, substrate_struct) -> List[PDB.Residu
             raise ValueError(
                 f"Exact match not found for substrate residue {lig_name} chain {chain_id} {resseq}{icode_str}")
     return matched
+
+
+# ---------- New: residue-ID based substrate selection ----------------
+
+_RES_TOKEN_RE = re.compile(r"""
+    ^\s*
+    (?:(?P<chain>[^:\s,]+)\s*:\s*)?   # optional chain like A or A_long
+    (?P<resseq>\d+)                   # residue sequence number
+    (?P<icode>[A-Za-z]?)              # optional insertion code (single letter)
+    \s*$
+""", re.VERBOSE)
+
+def _parse_res_tokens(spec: str) -> List[Tuple[str | None, int, str | None]]:
+    """Parse a residue specification string into (chain, resseq, icode) tuples."""
+    if not spec or not spec.strip():
+        raise ValueError("Empty -c/--center specification.")
+    tokens = [t.strip() for t in re.split(r"[,\s]+", spec) if t.strip()]
+    parsed: List[Tuple[str | None, int, str | None]] = []
+    for tok in tokens:
+        m = _RES_TOKEN_RE.match(tok)
+        if not m:
+            raise ValueError(
+                f"Invalid residue specifier '{tok}'. Use '123', '123A', 'A:123', or 'A:123A'."
+            )
+        chain = m.group("chain")
+        resseq = int(m.group("resseq"))
+        icode = m.group("icode") or None
+        parsed.append((chain, resseq, icode))
+    return parsed
+
+
+def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Residue]:
+    """
+    Resolve a comma/space-separated residue list into residues within the complex.
+    - Chain may be omitted (matches all chains).
+    - Insertion code may be omitted (matches any insertion code for that resseq).
+    """
+    targets = _parse_res_tokens(spec)
+    found: List[PDB.Residue.Residue] = []
+    seen: Set[Tuple] = set()
+
+    for chain_req, resseq_req, icode_req in targets:
+        matches: List[PDB.Residue.Residue] = []
+        for model in complex_struct:
+            for chain in model:
+                if chain_req is not None and chain.id != chain_req:
+                    continue
+                for res in chain.get_residues():
+                    # res.id: (hetfield, resseq, icode)
+                    _, resseq, icode = res.id
+                    if resseq != resseq_req:
+                        continue
+                    if icode_req is not None and icode != icode_req:
+                        continue
+                    # If icode not specified, accept any icode for that number
+                    fid = res.get_full_id()
+                    if fid not in seen:
+                        seen.add(fid)
+                        matches.append(res)
+        if not matches:
+            chain_txt = f"{chain_req}:" if chain_req is not None else ""
+            icode_txt = icode_req or ""
+            raise ValueError(f"Residue '{chain_txt}{resseq_req}{icode_txt}' not found in complex.")
+        found.extend(matches)
+
+    return found
+
+
+def resolve_substrate_residues(complex_struct, center_spec: str) -> List[PDB.Residue.Residue]:
+    """
+    Determine substrate residues from a PDB path or residue-ID list.
+    """
+    if os.path.exists(center_spec):
+        substrate_struct = load_structure(center_spec, "substrate")
+        return find_substrate_residues(complex_struct, substrate_struct)
+    # Otherwise interpret as residue-ID list
+    return find_substrate_by_idspec(complex_struct, center_spec)
 
 
 # ---------------------------------------------------------------------
@@ -576,11 +665,11 @@ def pdb2pocket():
     )
 
     complex_struct = load_structure(args.complex_pdb, "complex")
-    substrate_struct = load_structure(args.substrate_pdb, "substrate")
 
-    substrate_residues = find_substrate_residues(complex_struct, substrate_struct)
+    # Resolve substrate residues from PDB path or residue-ID list
+    substrate_residues = resolve_substrate_residues(complex_struct, args.substrate_pdb)
     substrate_ids = {r.get_full_id() for r in substrate_residues}
-    logging.info("[pdb2pocket] Substrate residues matched: resn %s",
+    logging.info("[pdb2pocket] Substrate residues matched: resseq %s",
                  [r.id[1] for r in substrate_residues])
 
     selected_ids = select_residues(complex_struct, substrate_residues,
