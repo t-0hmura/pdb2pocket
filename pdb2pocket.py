@@ -61,9 +61,9 @@ Options
 ~~~~~~~
 -r / --radius       Distance (Å) from any substrate atom for residue inclusion
                     (default: 2.6 Å).
---radius_het2het    Distance (Å) from substrate hetero-atoms to other hetero-atoms
-                    for additional residue inclusion (default: 3.6 Å).
---include_H2O       Include crystallographic/explicit waters (default: false).
+--radius_het2het    Distance (Å) from substrate hetero-element-atoms to protein hetero-element-atoms
+                    for additional residue inclusion. It has to be larger than -r when using this option. (default: 2.6 Å).
+--include_H2O       Include crystallographic/explicit waters (default: true).
 --exclude_backbone  Remove all main-chain atoms (N, H, CA, HA, C, O) from every
                     amino-acid residue except the substrate (default: true).
                     **For PRO, the N, CA, and HA* atoms are retained.**
@@ -136,7 +136,8 @@ def parse_args() -> argparse.Namespace:
                    help="Residue cut-off in Å from any substrate atom "
                         "(default: 2.6)")
     p.add_argument("--radius_het2het", type=float, default=2.6,
-                   help="Cut-off between Hetero elements of Protein residues and Substrates in Å "
+                   help="Distance (Å) from substrate hetero-element-atoms to protein hetero-element-atoms for additional residue inclusion. ",
+                        "It has to be larger than -r when using this option. "
                         "(default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
                    help="Include water molecules (default: true)")
