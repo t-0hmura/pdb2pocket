@@ -61,9 +61,9 @@ Arguments
     Either (1) a **PDB path** containing exactly the substrate residue(s),
     or (2) a comma/space‑separated list of residue IDs: `'123,124'` or
     `'A:123,B:456'` (insertion codes: `'123A'` / `'A:123A'`).  
-    ※ PDB path mode matches residues by **exact atom coordinates (±1e‑3 Å)** to the
-       complex; use a file cut from the same complex. For robustness, residue‑ID
-       mode is recommended.
+    Note: PDB path mode matches residues by **exact atom coordinates (±1e‑3 Å)** to the
+          complex; use a file cut from the same complex. For robustness, residue‑ID
+          mode is recommended.
 
 -o / --output  output_pdb
     Output PDB path (default: `pocket.pdb`).
