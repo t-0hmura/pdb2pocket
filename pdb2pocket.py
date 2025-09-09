@@ -1,98 +1,101 @@
 """
-pdb2pocket.py — Automated Binding-Pocket extractor for protein–substrate complexes
-============================================================================
+pdb2pocket.py — Automated Binding‑Pocket extractor for protein–substrate complexes
+=================================================================================
 
-Binding-Pocket (Active Site) Extracter for QM/MM and Cluster model calculation, 
-for example, for studying enzyme catalytic mechanisms.
+Extracts an ML/QM pocket (active site) around specified substrate residue(s),
+applies backbone/side‑chain truncation with biochemical safeguards, and
+(optionally) adds link hydrogens for severed bonds. Designed for QM/MM and ML/MM.
 
-Key features
-------------
-* **Residue selection around the substrate**  
-  1. Any residue that has *any* atom within **--radius** Å of a substrate atom  
-     is selected.  
-  2. Additionally, hetero-atoms (non-C/H) of any residue that fall within  
-     **--radius_het2het** Å of a substrate hetero-atom pull in their parent residues.  
-  3. Water molecules are included by default; set `--include_H2O false` to drop them.  
+Core logic
+--------------------
+• **Residue inclusion**
+  - Any residue with *any atom* within **--radius** Å of a substrate atom is included.
+  - **--radius_het2het** adds residues based on **substrate–protein hetero‑atom**
+    proximity (**non‑C/H** on both sides); this is **independent** of --radius.
+  - Waters are included by default; use `--include_H2O false` to drop them.
 
-* **Side-chain/backbone truncation rules**  
-  * **Isolated residues** (segment length = 1) are trimmed to *pure side-chain*:
-    backbone atoms {N, CA, C, O, OXT, H/H1-3, HN, HA/HA2/HA3} are deleted  
-    (exception – **PRO never loses N, CA, HA, H/H1-3\*** so the five-membered ring stays
-    intact).  
-  * **Continuous peptide stretches** retain their internal backbone; only
-    terminal caps are removed (N-terminal: N/H*, C-terminal: C/O/OXT).  
-  * **Cys–Cys disulfides**: if either cysteine of a C–Sγ···Sγ–C pair (≤ 2.5 Å)
-    is in the Active Site, its partner cysteine is added automatically.
-  * **`--exclude_backbone true`**: for *all* amino-acid residues **except the
-    substrate**, the entire main-chain scaffold (N, H*, CA, HA*, C, O) is removed,
-    leaving only side-chain atoms. **For PRO, the N, CA, HA, H/H1-3\* atoms are
-    retained.**
-  * **Proline adjacency rule**: if a selected **PRO** is **not** at the chain N-terminus,
-    its **N-side (preceding)** residue is automatically included. When backbone
-    exclusion is active, that neighbor’s carbonyl **C** and **O/OXT** are preserved
-    so the peptide bond to PRO–N remains intact. **Additionally, the neighbor’s
-    CA is *always* preserved (independent of `--exclude_backbone`).**
+• **Truncation & special cases**
+  - **Isolated residues** → trim to *pure side‑chain*. Backbone atoms
+    {N, CA, C, O, OXT, H/H1‑3, HN, HA/HA2/HA3} are removed.
+    **Exception:** **PRO/HYP** keep N, CA, HA, H* to preserve the ring.
+  - **Continuous peptide stretches** keep their internal backbone; only terminal
+    caps are removed (N‑cap: N/H*, C‑cap: C/O/OXT).  
+    When `--exclude_backbone true`, main chains are removed for all non‑substrate
+    residues **except** the PRO/HYP retention and the PRO‑adjacency preservation below.
+  - **Cys–Cys disulfides:** partner CYS within **≤ 2.5 Å (SG–SG)** is auto‑included.
+  - **PRO adjacency:** if a selected **PRO** is not N‑terminal, include its
+    **immediately preceding amino‑acid** (non‑amino records are skipped).  
+    For that neighbor, **CA is always kept** (independent of `--exclude_backbone`);
+    and when backbone exclusion is on, **C** and **O/OXT** are also kept so the
+    peptide bond to PRO–N remains intact.
 
-* **Link-H addition for cut bonds** (optional with `--add_linkH`)  
-  * For bonds cut by truncation, add a hydrogen **along the severed bond direction**:
-    **1.09 Å** when the **parent atom is Carbon**.  
-  * The link-H atoms are appended **after the extracted structure**, separated by a **TER**
-    line, and emitted as a contiguous block of `HETATM` records with **atom name `HL`**
-    and **residue name `LKH`**.
+• **Link‑H for cut bonds** (`--add_linkH`)
+  - Carbon‑only placement along the cut‑bond direction at **1.09 Å** (C–H).
+  - Appended **only if present**, preceded by a **TER**, as a contiguous block of
+    `HETATM` records with atom name **HL** and residue name **LKH**.
 
-* **Output**  
-  A new PDB (<output_pdb>) that contains only the selected residues, already
-  truncated according to the rules above and suitable for downstream ML/MM
-  workflows.  If `--add_linkH true` is specified, a `TER` line is followed by a
-  block of link-H atoms.
+CLI
+---
+Usage:
+    pdb2pocket -i complex.pdb -c substrate.pdb [-o pocket.pdb] \
+               [-r 2.6] [--radius_het2het 2.6] \
+               [--include_H2O true|false] [--exclude_backbone true|false] \
+               [--add_linkH true|false] [-v]
 
-Command-line usage
-------------------
-    pdb2pocket -i complex.pdb -c substrate.pdb \
-        [-o pocket.pdb]
-        [-r / --radius 2.6] [--radius_het2het 2.6] \
-        [--include_H2O true|false] [--exclude_backbone true|false] \
-        [--add_linkH true|false]
-        [-v / --verbose]
-
-    # -c also accepts residue-ID lists
+    # -c also accepts residue‑ID lists (insertion codes allowed)
     pdb2pocket -i complex.pdb -c '123,124'
     pdb2pocket -i complex.pdb -c 'A:123,B:456'
-    # (Insertion codes supported as 123A or A:123A)
+    # e.g., '123A' or 'A:123A' for insertion codes
 
-Example
-    pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb -r 6.0 --radius_het2het 6.0 --include_H2O true --exclude_backbone true --add_linkH true
+Examples:
+    pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb -r 6.0 \
+               --radius_het2het 6.0 --include_H2O true \
+               --exclude_backbone true --add_linkH true
 
 Arguments
-~~~~~~~~~
--i / --input  complex_pdb      Protein–substrate complex PDB file (all atoms).
--c / --center substrate_spec   Either a PDB containing *exactly* the substrate residue(s),
-                               or a comma/space-separated list of residue IDs:
-                               '123,124' or 'A:123,B:456'. Insertion codes allowed
-                               as '123A' or 'A:123A'.
--o / --output output_pdb       Path where the trimmed ML-region PDB will be written.
+---------
+-i / --input   complex_pdb
+    Protein–substrate **complex** PDB (all atoms).
+
+-c / --center  substrate_spec
+    Either (1) a **PDB path** containing exactly the substrate residue(s),
+    or (2) a comma/space‑separated list of residue IDs: `'123,124'` or
+    `'A:123,B:456'` (insertion codes: `'123A'` / `'A:123A'`).  
+    ※ PDB path mode matches residues by **exact atom coordinates (±1e‑3 Å)** to the
+       complex; use a file cut from the same complex. For robustness, residue‑ID
+       mode is recommended.
+
+-o / --output  output_pdb
+    Output PDB path (default: `pocket.pdb`).
 
 Options
-~~~~~~~
--r / --radius       Distance (Å) from any substrate atom for residue inclusion
-                    (default: 2.6 Å).
---radius_het2het    The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. 
-                    Additional Residues are included when `--radius_het2het` is larger than `--radius`. (default: 2.6)
---include_H2O       Include crystallographic/explicit waters (default: true).
---exclude_backbone  Remove all main-chain atoms (N, H, CA, HA, C, O) from every
-                    amino-acid residue except the substrate (default: true).
-                    **For PRO, the N, CA, and HA* atoms are retained.**
-                    If false, only terminal N and C caps are removed.
---add_linkH         Add link hydrogens for severed bonds and append them after a TER line
-                    with atom name HL and residue name LKH. Coordinates are placed along
-                    the cut-bond direction at 1.09 Å for **C–H only**. (default: true)
--v / --verbose      Enable verbose logging (INFO level). Default logging level is WARNING.
+-------
+-r / --radius
+    Cutoff (Å) from any substrate atom for residue inclusion. Default: **2.6**.
+
+--radius_het2het
+    Cutoff (Å) for **substrate–protein hetero‑atom** proximity (**non‑C/H**);
+    applied **independently** of --radius. Default: **2.6**.
+
+--include_H2O
+    Include crystallographic/explicit waters. Default: **true**.
+
+--exclude_backbone
+    Remove all main‑chain atoms (N, H*, CA, HA*, C, O) from every non‑substrate
+    amino‑acid. **PRO/HYP** keep N, CA, HA, H*. Default: **true**.
+
+--add_linkH
+    Add carbon‑only link‑H at 1.09 Å for cut bonds; if any are added, insert a
+    **TER** then a contiguous `HL`/`LKH` HETATM block. Default: **true**.
+
+-v / --verbose
+    INFO logging (default is WARNING).
 
 Dependencies
 ------------
 * Python ≥ 3.9
-* Biopython ≥ 1.80 (for `Bio.PDB`)
-* NumPy (indirectly via Biopython)
+* Biopython ≥ 1.80
+* NumPy
 """
 
 from __future__ import annotations
@@ -145,34 +148,32 @@ def str2bool(v: str) -> bool:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Extract Binding-Pocket (Active Site) structure around one or more substrate residues from PDB or residue IDs.")
+        description="Extract a binding pocket around substrate residues (from a PDB or residue IDs), with truncation and optional link‑H."
+    )
 
     p.add_argument("-i", "--input",   dest="complex_pdb",   required=True,
                    metavar="complex.pdb",
-                   help="Protein–substrate complex PDB file")
+                   help="Protein–substrate complex PDB (all atoms).")
     p.add_argument("-c", "--center", dest="substrate_pdb", required=True,
                    metavar="substrate.pdb | '123,124' | 'A:123,B:456'",
-                   help=("Substrate spec: (1) PDB path containing the substrate residue(s), "
-                         "or (2) comma/space-separated residue IDs, e.g., '123,124' or 'A:123,B:456'. "
-                         "Insertion codes allowed as '123A' or 'A:123A'."))
-
+                   help=("Substrate spec: PDB path containing the substrate residues, "
+                         "or a comma/space‑separated list like '123,124' or 'A:123,B:456'. "
+                         "Insertion codes allowed as '123A' / 'A:123A'."))
     p.add_argument("-o", "--output",  dest="output_pdb",    required=False,
                    metavar="pocket.pdb", type=str, default='pocket.pdb',
-                   help="Output PDB file for the extracted Binding-Pocket (Active Site)")
+                   help="Output PDB path (default: pocket.pdb).")
     p.add_argument("-r", "--radius", type=float, default=2.6,
-                   help="Residue cut-off in Å from any substrate atom (default: 2.6)")
+                   help="Cutoff (Å) from any substrate atom for residue inclusion. (default: 2.6)")
     p.add_argument("--radius_het2het", type=float, default=2.6,
-                   help="The distance (Å) from substrate hetero-element atoms to protein hetero-element atoms used for additional residue inclusion. Additional Residues are included when `--radius_het2het` is larger than `--radius`. (default: 2.6)")
+                   help="Cutoff (Å) for substrate–protein hetero‑atom proximity (non‑C/H); applied independently of --radius. (default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
-                   help="Include water molecules (default: true)")
+                   help="Include waters. (default: true)")
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
-                   help=("Delete all main-chain atoms from non-substrate residues. "
-                         " For PRO, the N, CA, HA, H/H1-3* atoms are retained. (default: true)"))
+                   help="Delete main‑chain atoms from non‑substrate residues; PRO/HYP keep N, CA, HA, H*. (default: true)")
     p.add_argument("--add_linkH", type=str2bool, default=True,
-                   help=("Append link hydrogens for severed bonds after a TER line. "
-                         "HL atom name, LKH residue name. Distance: C–H 1.09 Å (carbon-only). (default: true)"))
+                   help="Add carbon‑only link‑H at 1.09 Å and append after a TER as HL/LKH HETATM records. (default: true)")
     p.add_argument("-v", "--verbose", action="store_true",
-                   help="Enable verbose logging (INFO level)")
+                   help="Enable INFO logging.")
     return p.parse_args()
 
 
