@@ -59,12 +59,12 @@ Arguments
 
 Options
 ~~~~~~~
--r / --radius R       Distance (Å) from any substrate atom for residue inclusion
+-r / --radius       Distance (Å) from any substrate atom for residue inclusion
                     (default: 2.6 Å).
---radius_het2het R      Distance (Å) from substrate hetero-atoms to other hetero-atoms
+--radius_het2het    Distance (Å) from substrate hetero-atoms to other hetero-atoms
                     for additional residue inclusion (default: 3.6 Å).
---include_H2O bool  Include crystallographic/explicit waters (default: false).
---exclude_backbone bool Remove all main-chain atoms (N, H, CA, HA, C, O) from every
+--include_H2O       Include crystallographic/explicit waters (default: false).
+--exclude_backbone  Remove all main-chain atoms (N, H, CA, HA, C, O) from every
                     amino-acid residue except the substrate (default: true).
                     **For PRO, the N, CA, and HA* atoms are retained.**
                     If false, only terminal N and C caps are removed.
@@ -120,14 +120,14 @@ def str2bool(v: str) -> bool:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Extract Binding-Pocket structure around one or more substrate residues from PDB.")
+        description="Extract Binding-Pocket (Active Site) structure around one or more substrate residues from PDB.")
 
     p.add_argument("-i", "--input",   dest="complex_pdb",   required=True,
                    metavar="complex.pdb",
                    help="Protein–substrate complex PDB file")
     p.add_argument("-c", "--center", dest="substrate_pdb", required=True,
                    metavar="substrate.pdb",
-                   help="Substrate/substrate PDB file (one or more residues)")
+                   help="Substrates PDB file (one or more residues)")
 
     p.add_argument("-o", "--output",  dest="output_pdb",    required=False,
                    metavar="pocket.pdb",
@@ -139,10 +139,10 @@ def parse_args() -> argparse.Namespace:
                    help="Hetero-hetero cut-off in Å "
                         "(default: 2.6)")
     p.add_argument("--include_H2O", type=str2bool, default=True,
-                   help="Include water molecules (default: false)")
+                   help="Include water molecules (default: true)")
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
                    help=("Delete all main-chain atoms from non-substrate residues "
-                         "(default: true). For PRO, the N, CA, and HA* atoms are retained."))
+                         "(default: true). For PRO, the N, CA, HA, H/H1-3* atoms are retained."))
     return p.parse_args()
 
 
@@ -382,7 +382,7 @@ def pdb2pocket():
     io = PDB.PDBIO()
     io.set_structure(complex_struct)
     io.save(args.output_pdb, AS_Select(selected_ids, skip_map))
-    print(f"[pdb2pocket] Active Site saved to {args.output_pdb}")
+    print(f"[pdb2pocket] Binding-Pocket (Active Site) saved to {args.output_pdb}")
 
 
 if __name__ == "__main__":
