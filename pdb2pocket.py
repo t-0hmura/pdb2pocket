@@ -27,11 +27,24 @@ Key features
     substrate**, the entire main-chain scaffold (N, H*, CA, HA*, C, O) is removed,
     leaving only side-chain atoms. **For PRO, the N, CA, HA, H/H1-3\* atoms are
     retained.**
+  * **Proline adjacency rule**: if a selected **PRO** is **not** at the chain N-terminus,
+    its **N-side (preceding)** residue is automatically included. When backbone
+    exclusion is active, that neighbor’s carbonyl **C** and **O/OXT** are preserved
+    so the peptide bond to PRO–N remains intact. **Additionally, the neighbor’s
+    CA is *always* preserved (independent of `--exclude_backbone`).**
+
+* **Link-H addition for cut bonds** (optional with `--add_linkH`)  
+  * For bonds cut by truncation, add a hydrogen **along the severed bond direction**:
+    **1.09 Å** when the **parent atom is Carbon**.  
+  * The link-H atoms are appended **after the extracted structure**, separated by a **TER**
+    line, and emitted as a contiguous block of `HETATM` records with **atom name `HL`**
+    and **residue name `LKH`**.
 
 * **Output**  
   A new PDB (<output_pdb>) that contains only the selected residues, already
   truncated according to the rules above and suitable for downstream ML/MM
-  workflows.
+  workflows.  If `--add_linkH true` is specified, a `TER` line is followed by a
+  block of link-H atoms.
 
 Command-line usage
 ------------------
@@ -39,10 +52,11 @@ Command-line usage
         [-o pocket.pdb]
         [-r / --radius 2.6] [--radius_het2het 2.6] \
         [--include_H2O true|false] [--exclude_backbone true|false] \
+        [--add_linkH true|false]
         [-v / --verbose]
 
 Example
-    pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb -r 6.0 --radius_het2het 6.0 --include_H2O true --exclude_backbone true
+    pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb -r 6.0 --radius_het2het 6.0 --include_H2O true --exclude_backbone true --add_linkH true
 
 Arguments
 ~~~~~~~~~
@@ -61,6 +75,9 @@ Options
                     amino-acid residue except the substrate (default: true).
                     **For PRO, the N, CA, and HA* atoms are retained.**
                     If false, only terminal N and C caps are removed.
+--add_linkH         Add link hydrogens for severed bonds and append them after a TER line
+                    with atom name HL and residue name LKH. Coordinates are placed along
+                    the cut-bond direction at 1.09 Å for **C–H only**. (default: true)
 -v / --verbose      Enable verbose logging (INFO level). Default logging level is WARNING.
 
 Dependencies
@@ -74,6 +91,8 @@ from __future__ import annotations
 import argparse
 import logging
 from typing import Dict, List, Set, Tuple
+import io as _io
+import numpy as np
 
 from Bio import PDB
 from Bio.PDB import NeighborSearch
@@ -137,6 +156,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--exclude_backbone", type=str2bool, default=True,
                    help=("Delete all main-chain atoms from non-substrate residues. "
                          " For PRO, the N, CA, HA, H/H1-3* atoms are retained. (default: true)"))
+    p.add_argument("--add_linkH", type=str2bool, default=True,
+                   help=("Append link hydrogens for severed bonds after a TER line. "
+                         "HL atom name, LKH residue name. Distance: C–H 1.09 Å (carbon-only). (default: true)"))
     p.add_argument("-v", "--verbose", action="store_true",
                    help="Enable verbose logging (INFO level)")
     return p.parse_args()
@@ -239,6 +261,46 @@ def augment_disulfides(structure, selected_ids: Set[Tuple],
 
 
 # ---------------------------------------------------------------------
+#   Proline augmentation (N-side neighbor inclusion)
+# ---------------------------------------------------------------------
+
+def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
+    """
+    Ensure that if a selected PRO is not at the N-terminus, the immediately
+    preceding (N-side) amino-acid residue is also selected.
+    """
+    added = 0
+    # Work on a snapshot since we may mutate selected_ids
+    for fid in list(selected_ids):
+        model_id, chain_id, res_id = fid[1], fid[2], fid[3]
+        res: PDB.Residue.Residue = structure[model_id][chain_id].child_dict[res_id]
+        if res.get_resname() != "PRO":
+            continue
+        chain = structure[model_id][chain_id]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        # Find the index of res within the chain
+        try:
+            idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+        except StopIteration:
+            continue
+        # Scan backward for the nearest previous amino-acid residue
+        prev_res = None
+        for j in range(idx - 1, -1, -1):
+            rj = residues[j]
+            if rj.get_resname() in AMINO_ACIDS:
+                prev_res = rj
+                break
+        if prev_res is None:
+            continue  # PRO at N-terminus
+        prev_fid = prev_res.get_full_id()
+        if prev_fid not in selected_ids:
+            selected_ids.add(prev_fid)
+            added += 1
+    if added:
+        logging.info("[pdb2pocket] Added %d N-side neighbor residues for PRO.", added)
+
+
+# ---------------------------------------------------------------------
 #   Backbone trimming / skip-map generation
 # ---------------------------------------------------------------------
 
@@ -291,13 +353,13 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
             # C-terminal cap deletion
             add(c_id, {"C", "O", "OXT"})
 
-            # Isolated stretch – remove CA/HA* (except PRO)
+            # Isolated stretch – remove CA/HA* (except PRO/HYP)
             if single and n_res.get_resname() not in {"PRO", "HYP"}:
                 add(n_id, {"CA", "HA", "HA2", "HA3"})
 
     # ---------------------------------------------------------------------
     #   Optional: remove *all* backbone atoms from every non-substrate residue
-    #             PRO keeps N, CA, and HA* to preserve the ring.
+    #             PRO/HYP keep N, CA, and HA* to preserve the ring.
     # ---------------------------------------------------------------------
     if exclude_backbone:
         for fid in selected_ids:
@@ -313,7 +375,176 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                     to_remove = BACKBONE_ALL
                 skip.setdefault(fid, set()).update(to_remove)
 
+        # -------------------------------------------------------------
+        # PRO adjacency preservation (backbone-capping side):
+        # If a selected PRO has its N-side neighbor also selected,
+        # retain that neighbor's carbonyl C and O/OXT so the peptide
+        # bond to PRO–N is kept (no N-based link-H needed).
+        # -------------------------------------------------------------
+        for fid in selected_ids:
+            res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+            if res.get_resname() != "PRO":
+                continue
+            chain = structure[fid[1]][fid[2]]
+            residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+            try:
+                idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+            except StopIteration:
+                continue
+            # nearest previous amino-acid residue
+            prev_res = None
+            for j in range(idx - 1, -1, -1):
+                rj = residues[j]
+                if rj.get_resname() in AMINO_ACIDS:
+                    prev_res = rj
+                    break
+            if prev_res is None:
+                continue
+            prev_fid = prev_res.get_full_id()
+            if prev_fid in selected_ids:
+                sk = skip.setdefault(prev_fid, set())
+                # Ensure peptide carbonyl stays
+                for nm in ("C", "O", "OXT"):
+                    if nm in sk:
+                        sk.remove(nm)
+
+    # ---------------------------------------------------------------------
+    #   PRO adjacency preservation (CA always on N-side neighbor)
+    #   This must be independent of --exclude_backbone.
+    # ---------------------------------------------------------------------
+    for fid in selected_ids:
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if res.get_resname() != "PRO":
+            continue
+        chain = structure[fid[1]][fid[2]]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        try:
+            idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+        except StopIteration:
+            continue
+        # nearest previous amino-acid residue
+        prev_res = None
+        for j in range(idx - 1, -1, -1):
+            rj = residues[j]
+            if rj.get_resname() in AMINO_ACIDS:
+                prev_res = rj
+                break
+        if prev_res is None:
+            continue
+        prev_fid = prev_res.get_full_id()
+        if prev_fid in selected_ids:
+            sk = skip.setdefault(prev_fid, set())
+            # Always keep CA for the N-side neighbor of PRO
+            if "CA" in sk:
+                sk.remove("CA")
+
     return skip
+
+
+def _atom_present_in_output(res: PDB.Residue.Residue, name: str, skip_set: Set[str]) -> bool:
+    """Return True if atom exists in original residue AND is not marked for deletion."""
+    return (name in res) and (name not in skip_set)
+
+def _atom_removed_by_truncation(res: PDB.Residue.Residue, name: str, skip_set: Set[str]) -> bool:
+    """Return True if atom exists in original residue AND is marked for deletion."""
+    return (name in res) and (name in skip_set)
+
+def compute_linkH_atoms(structure,
+                        selected_ids: Set[Tuple],
+                        skip_map: Dict[Tuple, Set[str]]) -> List[Tuple[float, float, float]]:
+    """
+    Identify severed bonds created by truncation and compute link-H coordinates.
+
+    Rules (simple, limited cases as requested):
+      - Normal residues: CB→CA, CA→N, CA→C
+      - PRO/HYP:         CA→C   (carbon-only link-H)
+    Parent atom **must be Carbon**; H is placed along (parent → removed_partner)
+    at **1.09 Å**.
+    """
+    link_coords: List[Tuple[float, float, float]] = []
+
+    for fid in selected_ids:
+        model_id, chain_id, res_id = fid[1], fid[2], fid[3]
+        res: PDB.Residue.Residue = structure[model_id][chain_id].child_dict[res_id]
+        if res.get_resname() in WATER_NAMES:
+            continue
+        skip_set = skip_map.get(fid, set())
+        resname = res.get_resname()
+
+        def _add_if_cut(parent_name: str, partner_name: str):
+            if not _atom_present_in_output(res, parent_name, skip_set):
+                return
+            if not _atom_removed_by_truncation(res, partner_name, skip_set):
+                return
+            parent = res[parent_name]
+            partner = res[partner_name]
+            parent_elem = (parent.element or parent.get_name()[0]).upper()
+            # Restrict to carbon-only link-H placement
+            if parent_elem != "C":
+                return
+            v = np.array(partner.get_coord(), dtype=float) - np.array(parent.get_coord(), dtype=float)
+            norm = np.linalg.norm(v)
+            if not np.isfinite(norm) or norm < 1e-6:
+                return
+            v /= norm
+            dist = 1.09  # C–H
+            h = np.array(parent.get_coord(), dtype=float) + v * dist
+            link_coords.append((float(h[0]), float(h[1]), float(h[2])))
+
+        if resname in {"PRO", "HYP"}:
+            # For PRO/HYP, only carbon-based placement remains
+            _add_if_cut("CA", "C")
+        else:
+            # Normal residues
+            _add_if_cut("CB", "CA")  # side-chain tether when backbone removed
+            _add_if_cut("CA", "N")   # N-terminus cap removal
+            _add_if_cut("CA", "C")   # C-terminus cap removal
+
+    return link_coords
+
+def _max_serial_from_pdb_text(pdb_text: str) -> int:
+    max_serial = 0
+    for line in pdb_text.splitlines():
+        if line.startswith("ATOM") or line.startswith("HETATM"):
+            try:
+                serial = int(line[6:11])
+                if serial > max_serial:
+                    max_serial = serial
+            except Exception:
+                continue
+    return max_serial
+
+def _format_linkH_block(link_coords: List[Tuple[float, float, float]],
+                        start_serial: int,
+                        chain_id: str = "L") -> str:
+    """
+    Format a contiguous HETATM block for link-H atoms.
+    - Atom name: HL
+    - Residue name: LKH
+    - Chain: chain_id (default 'L')
+    - Residue numbers: 1..N (one pseudo-residue per H, simple & robust)
+    """
+    lines: List[str] = []
+    serial = start_serial
+    resseq = 1
+    for (x, y, z) in link_coords:
+        serial += 1
+        # PDB HETATM formatting (simple, widely compatible)
+        # Columns: Record(1-6) Serial(7-11) ' ' Name(13-16) ' ' ResName(18-20) ' ' Chain(22) ResSeq(23-26)
+        #          x(31-38) y(39-46) z(47-54) Occ(55-60) B(61-66) Element(77-78)
+        line = (
+            f"HETATM{serial:5d} "
+            f"{'HL':>4s} "
+            f"{'LKH':>3s} "
+            f"{chain_id}"
+            f"{resseq:4d}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}"
+            f"{1.00:6.2f}{0.00:6.2f}"
+            f"          {'H':>2s}"
+        )
+        lines.append(line)
+        resseq += 1
+    return ("\n".join(lines) + ("\n" if lines else ""))
 
 
 # ---------------------------------------------------------------------
@@ -358,6 +589,9 @@ def pdb2pocket():
 
     augment_disulfides(complex_struct, selected_ids)
 
+    # Ensure PRO's N-side neighbor is included (if any)
+    augment_proline_prev_neighbor(complex_struct, selected_ids)
+
     # count raw atoms
     raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
     logging.info("[pdb2pocket] Raw atoms: %d", raw)
@@ -372,10 +606,46 @@ def pdb2pocket():
     )
     logging.info("[pdb2pocket] Atoms after truncation: %d", kept_atoms)
 
+    # -------------------------------------------------------------
+    # Save structure (and optionally append link-H block)
+    # -------------------------------------------------------------
     io = PDB.PDBIO()
     io.set_structure(complex_struct)
-    io.save(args.output_pdb, AS_Select(selected_ids, skip_map))
-    logging.info("[pdb2pocket] Binding-Pocket (Active Site) saved to %s", args.output_pdb)
+
+    # Save to an in-memory buffer first so we can inject TER + link-H + END cleanly.
+    buf = _io.StringIO()
+    io.save(buf, AS_Select(selected_ids, skip_map))
+    main_pdb_text = buf.getvalue()
+
+    if args.add_linkH:
+        # Compute link-H coordinates from cut bonds
+        link_coords = compute_linkH_atoms(complex_struct, selected_ids, skip_map)
+        logging.info("[pdb2pocket] Link-H to add: %d", len(link_coords))
+
+        # Strip any trailing END lines and extra whitespace
+        lines = [ln for ln in main_pdb_text.splitlines() if ln.strip() != "END"]
+        if lines and lines[-1].strip() == "TER":
+            # avoid double TER if Biopython happened to add one (rare)
+            pass
+        main_no_end = "\n".join(lines)
+        if not main_no_end.endswith("\n"):
+            main_no_end += "\n"
+
+        final_parts = [main_no_end]
+        if link_coords:
+            final_parts.append("TER\n")
+            start_serial = _max_serial_from_pdb_text(main_no_end)
+            final_parts.append(_format_linkH_block(link_coords, start_serial))
+        final_parts.append("END\n")
+
+        with open(args.output_pdb, "w") as fh:
+            fh.write("".join(final_parts))
+        logging.info("[pdb2pocket] Binding-Pocket (Active Site) + link-H saved to %s", args.output_pdb)
+    else:
+        # No link-H: write exactly what Biopython produced
+        with open(args.output_pdb, "w") as fh:
+            fh.write(main_pdb_text)
+        logging.info("[pdb2pocket] Binding-Pocket (Active Site) saved to %s", args.output_pdb)
 
 
 if __name__ == "__main__":
