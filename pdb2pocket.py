@@ -13,6 +13,12 @@ Core logic
   - **--radius_het2het** adds residues based on **substrate–protein hetero‑atom**
     proximity (**non‑C/H** on both sides); this is **independent** of --radius.
   - Waters are included by default; use `--include_H2O false` to drop them.
+  - **Only when `--exclude_backbone false`:** If a selected residue has **any
+    backbone atom** (N, H*, CA, HA*, C, O, OXT) within `--radius` or `--radius_het2het`
+    of a substrate atom, its **immediate N‑side and C‑side amino‑acid neighbors** are also
+    included in the selection **only if peptide‑bond adjacent (C–N ≤ 1.9 Å)**. At true
+    **polypeptide termini** (no adjacent neighbor), the terminal **N/H1/H2/H3** (N‑end)
+    or **C/O/OXT** (C‑end) is **retained** (no cap deletion).
 
 • **Truncation & special cases**
   - **Isolated residues** → trim to *pure side‑chain*. Backbone atoms
@@ -297,34 +303,71 @@ def resolve_substrate_residues(complex_struct, center_spec: str) -> List[PDB.Res
 
 
 # ---------------------------------------------------------------------
+#   Polypeptide adjacency (C–N) helper
+# ---------------------------------------------------------------------
+
+def are_peptide_adjacent(prev_res: PDB.Residue.Residue,
+                         next_res: PDB.Residue.Residue,
+                         max_cn_dist: float = 1.9) -> bool:
+    """
+    Return True if prev_res—next_res are peptide-bond adjacent based on C(prev)–N(next) distance.
+    This guards against TER-crossing when chain IDs are blank (single chain bucket).
+    """
+    if prev_res.get_resname() not in AMINO_ACIDS or next_res.get_resname() not in AMINO_ACIDS:
+        return False
+    if ("C" not in prev_res) or ("N" not in next_res):
+        return False
+    try:
+        d = (prev_res["C"].get_vector() - next_res["N"].get_vector()).norm()
+    except Exception:
+        return False
+    return (d == d) and (d <= max_cn_dist)  # d==d to filter NaN
+
+
+# ---------------------------------------------------------------------
 #   Residue selection around the substrate
 # ---------------------------------------------------------------------
 
 def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue],
-                    r_as: float, r_het: float, include_h2o: bool) -> Set[Tuple]:
+                    r_as: float, r_het: float, include_h2o: bool) -> Tuple[Set[Tuple], Set[Tuple]]:
+    """
+    Return:
+      - selected_ids: Set of residue full-ids to output
+      - backbone_contact_ids: Subset whose inclusion had **any backbone atom**
+        (N, H*, CA, HA*, C, O, OXT) within r_as or r_het of a substrate atom.
+        (Waters ignored)
+    """
     substrate_atoms = [a for lig in substrate_res_list for a in lig]
     substrate_het = [a for a in substrate_atoms if a.element not in ("C", "H")]
     ns = NeighborSearch(list(complex_struct.get_atoms()))
 
     selected_ids: Set[Tuple] = {res.get_full_id() for res in substrate_res_list}
+    backbone_contact_ids: Set[Tuple] = set()
 
-    def maybe_add(atom):
+    def maybe_add(atom, via_backbone: bool):
         res = atom.get_parent()
         if not include_h2o and res.get_resname() in WATER_NAMES:
             return
         fid = res.get_full_id()
         selected_ids.add(fid)
+        if via_backbone and res.get_resname() in AMINO_ACIDS:
+            backbone_contact_ids.add(fid)
 
+    # standard radius: any atom within r_as
     for atom in substrate_atoms:
         for neigh in ns.search(atom.get_coord(), r_as):
-            maybe_add(neigh)
+            via_backbone_neigh = (neigh.get_name() in BACKBONE_ATOMS)
+            maybe_add(neigh, via_backbone_neigh)
+
+    # hetero-hetero radius: both sides non-C/H
     for atom in substrate_het:
         for neigh in ns.search(atom.get_coord(), r_het):
             if neigh.element in ("C", "H"):
                 continue
-            maybe_add(neigh)
+            via_backbone_neigh = (neigh.get_name() in BACKBONE_ATOMS)
+            maybe_add(neigh, via_backbone_neigh)
 
-    return selected_ids
+    return selected_ids, backbone_contact_ids
 
 
 # ---------------------------------------------------------------------
@@ -351,13 +394,14 @@ def augment_disulfides(structure, selected_ids: Set[Tuple],
 
 
 # ---------------------------------------------------------------------
-#   Proline augmentation (N-side neighbor inclusion)
+#   Proline augmentation (N-side neighbor inclusion; TER-aware)
 # ---------------------------------------------------------------------
 
 def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
     """
     Ensure that if a selected PRO is not at the N-terminus, the immediately
     preceding (N-side) amino-acid residue is also selected.
+    Uses peptide adjacency (C–N ≤ 1.9 Å) to avoid crossing TER boundaries.
     """
     added = 0
     # Work on a snapshot since we may mutate selected_ids
@@ -373,7 +417,7 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
             idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
         except StopIteration:
             continue
-        # Scan backward for the nearest previous amino-acid residue
+        # First previous amino-acid in file order
         prev_res = None
         for j in range(idx - 1, -1, -1):
             rj = residues[j]
@@ -381,13 +425,90 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
                 prev_res = rj
                 break
         if prev_res is None:
-            continue  # PRO at N-terminus
+            continue  # PRO at file-beginning or no previous AA
+        if not are_peptide_adjacent(prev_res, res):
+            continue  # Not peptide-adjacent → treat as N-terminus
         prev_fid = prev_res.get_full_id()
         if prev_fid not in selected_ids:
             selected_ids.add(prev_fid)
             added += 1
     if added:
-        logging.info("[pdb2pocket] Added %d N-side neighbor residues for PRO.", added)
+        logging.info("[pdb2pocket] Added %d N-side neighbor residues for PRO (TER-aware).", added)
+
+
+# ---------------------------------------------------------------------
+#   Backbone-contact neighbor augmentation (exclude_backbone == False; TER-aware)
+# ---------------------------------------------------------------------
+
+def augment_backbone_contact_neighbors(structure,
+                                       selected_ids: Set[Tuple],
+                                       backbone_contact_ids: Set[Tuple],
+                                       substrate_ids: Set[Tuple]) -> Tuple[Set[Tuple], Set[Tuple]]:
+    """
+    For residues (non-substrate) that had any **backbone atom** within the selection
+    radii, include their immediate N- and C-side amino-acid neighbors **only if
+    peptide-bond adjacent**. If a side has no peptide-adjacent neighbor (true
+    terminus; e.g., separated by TER), mark the residue to **keep** the respective
+    terminal atoms (N/H* for N-terminus; C/O/OXT for C-terminus).
+
+    Returns:
+      keep_ncap_ids, keep_ccap_ids  (sets of fids whose terminal caps must be preserved)
+    """
+    keep_ncap_ids: Set[Tuple] = set()
+    keep_ccap_ids: Set[Tuple] = set()
+    added = 0
+    termini_kept_n = 0
+    termini_kept_c = 0
+
+    for fid in list(backbone_contact_ids):
+        if fid in substrate_ids:
+            continue  # do not augment around substrate residues
+        model_id, chain_id, res_id = fid[1], fid[2], fid[3]
+        chain = structure[model_id][chain_id]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        try:
+            idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+        except StopIteration:
+            continue
+
+        cur_res = residues[idx]
+
+        # previous amino-acid (file order first AA) — require peptide adjacency
+        prev_res = None
+        for j in range(idx - 1, -1, -1):
+            rj = residues[j]
+            if rj.get_resname() in AMINO_ACIDS:
+                prev_res = rj
+                break
+        if prev_res is not None and are_peptide_adjacent(prev_res, cur_res):
+            prev_fid = prev_res.get_full_id()
+            if prev_fid not in selected_ids:
+                selected_ids.add(prev_fid)
+                added += 1
+        else:
+            keep_ncap_ids.add(fid)
+            termini_kept_n += 1
+
+        # next amino-acid — require peptide adjacency
+        next_res = None
+        for j in range(idx + 1, len(residues)):
+            rj = residues[j]
+            if rj.get_resname() in AMINO_ACIDS:
+                next_res = rj
+                break
+        if next_res is not None and are_peptide_adjacent(cur_res, next_res):
+            next_fid = next_res.get_full_id()
+            if next_fid not in selected_ids:
+                selected_ids.add(next_fid)
+                added += 1
+        else:
+            keep_ccap_ids.add(fid)
+            termini_kept_c += 1
+
+    if added or termini_kept_n or termini_kept_c:
+        logging.info("[pdb2pocket] Backbone-contact context (TER-aware): added %d neighbors; kept N-cap on %d, C-cap on %d residues.",
+                     added, termini_kept_n, termini_kept_c)
+    return keep_ncap_ids, keep_ccap_ids
 
 
 # ---------------------------------------------------------------------
@@ -395,6 +516,7 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
 # ---------------------------------------------------------------------
 
 def continuous_segments(sorted_ids: List[Tuple]):
+    """(kept for compatibility; unused in TER-aware segmentation below)"""
     segs, cur, prev = [], [], None
     for fid in sorted_ids:
         idx = fid[3][1]
@@ -410,8 +532,12 @@ def continuous_segments(sorted_ids: List[Tuple]):
 
 
 def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[Tuple],
-                       exclude_backbone: bool) -> Dict[Tuple, Set[str]]:
+                       exclude_backbone: bool,
+                       keep_ncap_ids: Set[Tuple] | None = None,
+                       keep_ccap_ids: Set[Tuple] | None = None) -> Dict[Tuple, Set[str]]:
     """Return a mapping full-id → atoms to delete."""
+    keep_ncap_ids = keep_ncap_ids or set()
+    keep_ccap_ids = keep_ccap_ids or set()
 
     # start with the original truncation logic (except for substrate residues)
     chain_map: Dict[Tuple[str, str], List[Tuple]] = {}
@@ -425,23 +551,50 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
 
     skip: Dict[Tuple, Set[str]] = {}
 
+    # --- TER-aware segmentation: split by peptide adjacency in file order ---
     for (model, chain), fids in chain_map.items():
-        fids.sort(key=lambda x: x[3][1])
-        for seg in continuous_segments(fids):
+        chain_obj = structure[model][chain]
+        residues_all: List[PDB.Residue.Residue] = list(chain_obj.get_residues())
+        index_map: Dict[Tuple, int] = {r.get_full_id(): i for i, r in enumerate(residues_all)}
+
+        # sort by file order
+        fids.sort(key=lambda x: index_map.get(x, 10**9))
+
+        # build segments by peptide-bond adjacency
+        segs: List[List[Tuple]] = []
+        cur_seg: List[Tuple] = []
+        for k, fid in enumerate(fids):
+            if not cur_seg:
+                cur_seg = [fid]
+                continue
+            prev_fid = cur_seg[-1]
+            prev_res = chain_obj.child_dict[prev_fid[3]]
+            cur_res = chain_obj.child_dict[fid[3]]
+            if are_peptide_adjacent(prev_res, cur_res):
+                cur_seg.append(fid)
+            else:
+                segs.append(cur_seg)
+                cur_seg = [fid]
+        if cur_seg:
+            segs.append(cur_seg)
+
+        # apply cap deletions on these TER-aware segments
+        for seg in segs:
             n_id, c_id = seg[0], seg[-1]
             single = len(seg) == 1
 
-            def add(fid, names):
-                skip.setdefault(fid, set()).update(names)
+            def add(fid_local, names):
+                skip.setdefault(fid_local, set()).update(names)
 
-            n_res = structure[model][chain].child_dict[n_id[3]]
-            c_res = structure[model][chain].child_dict[c_id[3]]
+            n_res = chain_obj.child_dict[n_id[3]]
+            c_res = chain_obj.child_dict[c_id[3]]
 
-            # N-terminal cap deletion
-            if n_res.get_resname() not in {"PRO", "HYP"}:
+            # N-terminal cap deletion (skip if PRO/HYP or explicitly kept)
+            if (n_res.get_resname() not in {"PRO", "HYP"}) and (n_id not in keep_ncap_ids):
                 add(n_id, {"N", "H", "H1", "H2", "H3", "HN"})
-            # C-terminal cap deletion
-            add(c_id, {"C", "O", "OXT"})
+            # C-terminal cap deletion (skip if explicitly kept)
+            if c_id not in keep_ccap_ids:
+                add(c_id, {"C", "O", "OXT"})
 
             # Isolated stretch – remove CA/HA* (except PRO/HYP)
             if single and n_res.get_resname() not in {"PRO", "HYP"}:
@@ -481,7 +634,7 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                 idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
             except StopIteration:
                 continue
-            # nearest previous amino-acid residue
+            # nearest previous amino-acid residue in file order
             prev_res = None
             for j in range(idx - 1, -1, -1):
                 rj = residues[j]
@@ -489,6 +642,9 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                     prev_res = rj
                     break
             if prev_res is None:
+                continue
+            # require peptide adjacency for preservation rule
+            if not are_peptide_adjacent(prev_res, res):
                 continue
             prev_fid = prev_res.get_full_id()
             if prev_fid in selected_ids:
@@ -501,6 +657,7 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
     # ---------------------------------------------------------------------
     #   PRO adjacency preservation (CA always on N-side neighbor)
     #   This must be independent of --exclude_backbone.
+    #   Also require peptide adjacency to avoid TER crossing.
     # ---------------------------------------------------------------------
     for fid in selected_ids:
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
@@ -520,6 +677,8 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                 prev_res = rj
                 break
         if prev_res is None:
+            continue
+        if not are_peptide_adjacent(prev_res, res):
             continue
         prev_fid = prev_res.get_full_id()
         if prev_fid in selected_ids:
@@ -673,21 +832,37 @@ def pdb2pocket():
     logging.info("[pdb2pocket] Substrate residues matched: resseq %s",
                  [r.id[1] for r in substrate_residues])
 
-    selected_ids = select_residues(complex_struct, substrate_residues,
-                                   args.radius, args.radius_het2het,
-                                   args.include_H2O)
+    selected_ids, backbone_contact_ids = select_residues(
+        complex_struct, substrate_residues,
+        args.radius, args.radius_het2het,
+        args.include_H2O
+    )
 
     augment_disulfides(complex_struct, selected_ids)
 
-    # Ensure PRO's N-side neighbor is included (if any)
+    # If exclude_backbone is False, provide backbone-contact context (TER-aware)
+    keep_ncap_ids: Set[Tuple] = set()
+    keep_ccap_ids: Set[Tuple] = set()
+    if not args.exclude_backbone and backbone_contact_ids:
+        kn, kc = augment_backbone_contact_neighbors(
+            complex_struct, selected_ids, backbone_contact_ids, substrate_ids
+        )
+        keep_ncap_ids.update(kn)
+        keep_ccap_ids.update(kc)
+
+    # Ensure PRO's N-side neighbor is included (if any; TER-aware)
     augment_proline_prev_neighbor(complex_struct, selected_ids)
 
     # count raw atoms
     raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
     logging.info("[pdb2pocket] Raw atoms: %d", raw)
 
-    skip_map = mark_atoms_to_skip(complex_struct, selected_ids, substrate_ids,
-                                  args.exclude_backbone)
+    skip_map = mark_atoms_to_skip(
+        complex_struct, selected_ids, substrate_ids,
+        args.exclude_backbone,
+        keep_ncap_ids if not args.exclude_backbone else None,
+        keep_ccap_ids if not args.exclude_backbone else None
+    )
 
     kept_atoms = sum(
         1 for fid in selected_ids
