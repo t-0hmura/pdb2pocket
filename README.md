@@ -10,7 +10,7 @@ It selects residues around a given substrate, applies **biochemically aware trun
 - **Radius‑based residue inclusion** around a substrate (atom‑wise within `--radius` Å).
 - Optional **hetero‑atom–to–hetero‑atom** proximity rule (`--radius_het2het`) to capture likely electrostatics/H‑bond partners while ignoring C/H contacts.
 - **Biochemically sensible truncation**:
-  - Isolated residues → pure **side‑chain** (remove N/CA/C/O and their H*).
+  - Isolated residues → pure **side‑chain** (remove N/CA/C/O and their H\*).
   - Continuous peptide stretches keep **internal backbone**, remove **terminal caps** only.
   - Global `--exclude_backbone` option to delete the main chain for all **non‑substrate** amino acids (with PRO/HYP safeguards).
 - **Proline safeguards**:
@@ -18,7 +18,8 @@ It selects residues around a given substrate, applies **biochemically aware trun
   - For that neighbor, **CA is always kept**; with backbone exclusion on, **C and O/OXT** are kept to preserve the peptide bond into **PRO–N**.
 - **Disulfide bridges**: if any selected **CYS/CYX** has an **SG** within ≤ **2.5 Å** of another, the **partner Cys** is auto‑included.
 - **Water handling**: include waters by default; `--include_H2O false` to drop.
-- **Link hydrogens** (`--add_linkH`): carbon‑only link‑H placed along cut‑bond directions at **1.09 Å** (C–H), appended as a contiguous `HETATM` block after a **TER**.
+- **Link hydrogens** (`--add_linkH`): carbon‑only link‑H placed along cut‑bond directions at **1.09 Å** (C–H), appended as a contiguous `HETATM` block after a **TER**.  
+  *Multi‑structure:* link‑H **targets & ordering** are enforced to be identical across models (coordinates remain model‑specific).
 
 ## Quick start
 
@@ -51,34 +52,44 @@ This installs the `pdb2pocket` CLI entry point.
 
 ```
 Usage:
+    # Single structure (legacy behavior)
     pdb2pocket -i complex.pdb -c substrate.pdb [-o pocket.pdb] \
                [-r 2.6] [--radius_het2het 2.6] \
                [--include_H2O true|false] [--exclude_backbone true|false] \
-               [--add_linkH true|false] [-v]
+               [--add_linkH true|false] [--selected_resn '123,124'] [-v]
 
     # -c also accepts residue‑ID lists (insertion codes allowed)
     pdb2pocket -i complex.pdb -c '123,124'
     pdb2pocket -i complex.pdb -c 'A:123,B:456'
     # e.g., '123A' or 'A:123A' for insertion codes
+
+    # Multiple structures → single multi‑MODEL output
+    pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
+               -o pocket_multi.pdb [other options...]
+
+    # Multiple structures → per‑structure single‑model outputs
+    pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
+               -o out1.pdb out2.pdb [out3.pdb ...] [other options...]
 ```
 
 **Arguments**
 
 | Flag | Name | Type | Default | Description |
 |---|---|---|---|---|
-| `-i`, `--input` | `complex_pdb` | path | **required** | Protein–substrate **complex** PDB (all atoms). |
+| `-i`, `--input` | `complex_pdb` | path(s) | **required** | Protein–substrate **complex** PDB(s). If multiple are given, they must have identical atom counts and ordering. |
 | `-c`, `--center` | `substrate_spec` | path or string | **required** | Either a **PDB path** containing exactly the substrate residue(s), or a comma/space‑separated list of residue IDs (see [Substrate specification](#substrate-specification)). |
-| `-o`, `--output` | `output_pdb` | path | `pocket.pdb` | Output file path. |
+| `-o`, `--output` | `output_pdb` | path(s) | `pocket.pdb` | Provide **one** path to write a **multi‑MODEL** PDB; or provide **N** paths where **N == number of inputs** to write **N single‑model PDBs** (one per input, in order). |
 
 **Options**
 
 | Flag | Type | Default | Effect |
 |---|---:|---:|---|
 | `-r`, `--radius` | float (Å) | `2.6` | Include any residue with **any atom** within this cutoff from a substrate atom. |
-| `--radius_het2het` | float (Å) | `2.6` | Additional inclusion based on **substrate–protein hetero‑atom** proximity (non‑C/H on both sides), independent of `--radius`. |
+| `--radius_het2het` | float (Å) | `0` (off; independent of `--radius`) | Additional inclusion based on **substrate–protein hetero‑atom** proximity (non‑C/H on both sides). |
 | `--include_H2O` | bool | `true` | Include explicit waters (`HOH`, `WAT`, `TIP3`, `SOL`). |
-| `--exclude_backbone` | bool | `true` | Delete main‑chain atoms (N, H*, CA, HA*, C, O) from every **non‑substrate** amino‑acid. **PRO/HYP** keep N, CA, HA, H*. |
+| `--exclude_backbone` | bool | `true` | Delete main‑chain atoms (N, H\*, CA, HA\*, C, O) from every **non‑substrate** amino‑acid. **PRO/HYP** keep N, CA, HA, H\*. |
 | `--add_linkH` | bool | `true` | Add **carbon‑only** link hydrogens at 1.09 Å for cut bonds; if any are added, insert a `TER` and then a contiguous `HL`/`LKH` HETATM block. |
+| `--selected_resn` | string | *(none)* | Comma/space‑separated residue IDs to **force‑include** (chain/insertion allowed, e.g., `'123,124'`, `'A:123,B:456'`, `'123A'`, `'A:123A'`). In multi‑structure mode, these are **OR‑unified** across models. |
 | `-v`, `--verbose` | flag | off | INFO‑level logging (default WARNING). |
 
 ## Substrate specification
@@ -106,6 +117,7 @@ You can provide the substrate **either** as (1) a **PDB file** or (2) a **residu
 - **Atom‑centric radius**: Any residue with **any atom** within `--radius` Å of **any substrate atom** is included.
 - **Hetero‑to‑hetero radius**: Apply `--radius_het2het` to **substrate hetero atoms** (non‑C/H) against **protein hetero atoms** (non‑C/H) only. This is **independent** of `--radius` and helps include functional partners even when the overall atom cloud is farther away.
 - **Waters**: `--include_H2O true` (default) includes crystallographic/explicit waters. Set to `false` to exclude.
+- **Backbone‑contact context (when `--exclude_backbone false`)**: if a selected residue’s **backbone atom** (N, H\*, CA, HA\*, C, O, OXT) contacts the substrate within either cutoff, include its **peptide‑adjacent** N‑side and C‑side neighbors (C–N ≤ 1.9 Å). If a true terminus, keep the respective cap atoms (N/H\* or C/O/OXT).
 
 ### Disulfide augmentation
 - For any selected **CYS/CYX** with **SG–SG ≤ 2.5 Å**, the **partner cysteine** is auto‑included to preserve disulfide chemistry.
@@ -129,6 +141,15 @@ You can provide the substrate **either** as (1) a **PDB file** or (2) a **residu
 - A link‑H is created **only if** the **parent atom is Carbon** and is **present** in the output while the partner is **removed** by truncation.
 - If any link‑H are added, they are appended **after a TER** as a contiguous `HETATM` block with atom name **`HL`** and residue name **`LKH`**.
 
+## Multi‑structure mode
+
+- Accept **multiple input PDBs** (they must have **identical atom counts and ordering**). Residue selection is performed per structure, then the **union** of selected residues is applied to all models.
+- Disulfides, PRO‑adjacency, and (when enabled) backbone‑contact neighbor augmentation are also **OR‑unified** so that the **pocket topology** is consistent across the ensemble.
+- **Outputs**:
+  - Provide **one** output path → a **single multi‑MODEL PDB** is written (one MODEL per input).
+  - Provide **N** output paths where **N == number of inputs** → **N single‑model PDBs** are written, one per input (in the corresponding order).
+- **Link‑H targets/order** must be identical across models; otherwise the tool raises an error (coordinates remain model‑specific).
+
 ## Output format
 
 - The pocket is written as a standard **PDB** file.
@@ -148,7 +169,12 @@ pdb2pocket -i complex.pdb -c '123'
 
 **Using a substrate PDB file (exact atom coordinates):**
 ```bash
-pdb2pocket -i complex.pdb -c substrate_only.pdb -o pocket.pdb
+pdb2pocket -i complex.pdb -c substrate_only.pdb
+```
+
+**Larger pocket:**
+```bash
+pdb2pocket -i complex.pdb -c '450' -r 10.0
 ```
 
 **Larger pocket with electrostatic partners (keep waters, add link‑H):**
@@ -169,6 +195,18 @@ pdb2pocket -i complex.pdb -c '123' -o pocket_sidechain_only.pdb \
 pdb2pocket -i complex.pdb -c 'A:123A' --include_H2O false
 ```
 
+**Multi‑structure → multi‑MODEL output:**
+```bash
+pdb2pocket -i complex1.pdb complex2.pdb -c 'A:123' -o pocket_multi.pdb \
+           -r 4.0 --radius_het2het 3.0 --include_H2O true
+```
+
+**Multi‑structure → per‑structure outputs:**
+```bash
+pdb2pocket -i complex1.pdb complex2.pdb complex3.pdb -c substrate.pdb \
+           -o pocket1.pdb pocket2.pdb pocket3.pdb --add_linkH true
+```
+
 ## Tips, gotchas & troubleshooting
 
 - **“Exact match not found …”**  
@@ -185,6 +223,8 @@ pdb2pocket -i complex.pdb -c 'A:123A' --include_H2O false
   The disulfide partner search uses **SG–SG ≤ 2.5 Å**. Adjust in code (`DISULFIDE_CUTOFF`) if your dataset uses different conventions.
 - **Coordinate chemistry sanity**  
   Link‑H are added **only from carbon parents**. If you disable link‑H, ensure your downstream QM/MM setup uses appropriate capping.
+- **Defaults note**  
+  `--radius_het2het` is **off** by default (`0`). Passing `0` is interpreted internally as a minimal non‑zero radius (0.001 Å) to allow stable searches; functionally it behaves as “off” for practical selection.
 
 ## Citation
 
@@ -192,7 +232,7 @@ If this tool contributes to your research, please cite the repository. Example B
 
 ```bibtex
 @software{pdb2pocket,
-  title        = {pdb2pocket: Automated binding-pocket extractor for QM/MM and ML/MM},
+  title        = {pdb2pocket: Automated binding-pocket extractor for QM/MM and Cluster model},
   author       = {Ohmura, T.},
   year         = {2025},
   url          = {https://github.com/t-0hmura/pdb2pocket}
@@ -200,5 +240,4 @@ If this tool contributes to your research, please cite the repository. Example B
 ```
 
 ## License
-
-See the **LICENSE** file in the repository. If no license is present, all rights are reserved by the authors until a license is added.
+`pdb2pocket` is available under a MIT License.
