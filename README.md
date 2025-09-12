@@ -228,7 +228,7 @@ pdb2pocket -i complex1.pdb complex2.pdb complex3.pdb -c substrate.pdb \
 
 ## Citation
 
-If this tool contributes to your research, please cite the repository. Example BibTeX (update fields as appropriate):
+If you find this work helpful for your research, please cite:
 
 ```bibtex
 @software{pdb2pocket,
