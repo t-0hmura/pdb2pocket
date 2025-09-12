@@ -1,5 +1,5 @@
 # pdb2pocket
-![overview](https://github.com/user-attachments/assets/7e1817ae-d08e-4bee-a1b7-c4b638ffbce3)
+![overview](https://github.com/user-attachments/assets/fb31f345-7e68-419c-8d94-b26996c68846)
 
 Automated **binding‑pocket (active site) extractor** for protein–substrate complexes.  
 It selects residues around a given substrate, applies **biochemically aware truncation** (side‑chain or backbone removal with special handling for **PRO** and **Cys–Cys disulfides**), and can **add link hydrogens** for severed bonds. Designed for **QM/MM**, **ML/MM**, and **Cluster model** generation.
