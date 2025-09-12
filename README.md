@@ -149,7 +149,6 @@ You can provide the substrate **either** as (1) a **PDB file** or (2) a **residu
 - **Outputs**:
   - Provide **one** output path → a **single multi‑MODEL PDB** is written (one MODEL per input).
   - Provide **N** output paths where **N == number of inputs** → **N single‑model PDBs** are written, one per input (in the corresponding order).
-- **Link‑H targets/order** must be identical across models; otherwise the tool raises an error (coordinates remain model‑specific).
 
 ## Output format
 
