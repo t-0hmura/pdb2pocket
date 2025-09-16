@@ -51,8 +51,6 @@ Charge summary
 * **METAL_ION** supplies charges for common cationic ions (if `resname` matches, e.g., ZN, MG, FE2).
 * **Waters** (HOH/WAT/TIP3/SOL) are **0**.
 * **Unknown residues** (not in AMINO_ACIDS/METAL_ION/WATER) are **0** unless `--ligand_charge` is given.
-  When provided, its value is distributed **equally** across unknown residues, preferring unknown
-  **substrate** residues if any exist.
 * **Multi‑structure note:** the **charge summary is computed on the first input PDB**.
 
 Multi‑structure mode
@@ -1042,20 +1040,12 @@ def compute_charge_summary(structure,
     ligand_total = sum(per_map[k] for k in unknown_keys)
     ion_total = sum(q for _, q in ion_entries)
 
-    # Prepare ordered list for logging/return (kept for API compatibility)
-    per_list: List[Tuple[str, float]] = []
-    for fid in fids_in_order:
-        key = _residue_key_from_fid(structure, fid)
-        per_list.append((_fmt_fid(structure, fid), float(per_map[key])))
-
     return {
         "total_charge": float(total),
         "protein_charge": float(aa_charge),
         "ligand_total_charge": float(ligand_total),
         "ion_total_charge": float(ion_total),
         "ion_charges": [(tag, float(q)) for tag, q in ion_entries],
-        "per_residue": per_list,
-        "per_residue_map": per_map,
     }
 
 def log_charge_summary(prefix: str,
