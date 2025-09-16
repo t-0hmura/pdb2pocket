@@ -1,6 +1,6 @@
 """
 pdb2pocket.py — Automated binding‑pocket (active‑site) extractor
-================================================================
+====================================================================
 
 Purpose
 -------
@@ -43,10 +43,19 @@ Link hydrogens (`--add_linkH`)
 * If any are added, append a **TER** then a contiguous **`HETATM` block** of
   atoms named **`HL`** in residue **`LKH`** (chain `L`), with serials continued from the main block.
 * In multi‑structure mode, link‑H **targets and ordering** are enforced to be
-  **identical across models**; coordinates remain model‑specific.
+  **identical across models**; coordinates remain model‑specific. The `--add_linkH`
+  flag is honored in **both** single‑ and multi‑structure modes.
+
+Charge summary
+* **AMINO_ACIDS** (dict) supplies the charge for amino‑acid residues (including common variants).
+* **METAL_ION** supplies charges for common cationic ions (if `resname` matches, e.g., ZN, MG, FE2).
+* **Waters** (HOH/WAT/TIP3/SOL) are **0**.
+* **Unknown residues** (not in AMINO_ACIDS/METAL_ION/WATER) are **0** unless `--ligand_charge` is given.
+  When provided, its value is distributed **equally** across unknown residues, preferring unknown
+  **substrate** residues if any exist.
+* **Multi‑structure note:** the **charge summary is computed on the first input PDB**.
 
 Multi‑structure mode
---------------------
 * Accept multiple input PDBs (same **atom count & order**). Each structure is
   selected independently; the **union** of selected residues is applied to all.
 * Disulfides, PRO‑adjacency, and (if enabled) backbone‑contact neighbor augmentation
@@ -54,6 +63,7 @@ Multi‑structure mode
 * Output options:
   - Provide **one** output path → write a **multi‑MODEL** PDB (one MODEL per input).
   - Provide **N** output paths where **N == number of inputs** → write **N** single‑model PDBs.
+* **Diagnostics:** atom counts (**raw** vs **after truncation**) are logged **per model**.
 
 CLI (synopsis)
 --------------
@@ -61,7 +71,9 @@ Single structure:
     pdb2pocket -i complex.pdb -c substrate.pdb [-o pocket.pdb]
                [-r 2.6] [--radius_het2het 2.6]
                [--include_H2O true|false] [--exclude_backbone true|false]
-               [--add_linkH true|false] [--selected_resn '123,124'] [-v]
+               [--add_linkH true|false] [--selected_resn '123,124']
+               [--ligand_charge Q]
+               [-v]
 
 Multiple structures → single multi‑MODEL:
     pdb2pocket -i complex1.pdb complex2.pdb [...] -c substrate_spec
@@ -71,9 +83,10 @@ Multiple structures → per‑structure outputs:
     pdb2pocket -i complex1.pdb complex2.pdb [...] -c substrate_spec
                -o pocket1.pdb pocket2.pdb [...] [other options...]
 
-Substrate specification:
-    -c accepts a **PDB path** (exact coordinate match on the first input; IDs propagated)
-    or a list of residue IDs: '123,124', 'A:123,B:456', '123A', 'A:123A' (insertion codes ok).
+Substrate specification
+-----------------------
+`-c/--center` accepts a **PDB path** (exact coordinate match on the first input; IDs propagated)
+or a list of residue IDs: `'123,124'`, `'A:123,B:456'`, `'123A'`, `'A:123A'` (insertion codes ok).
 
 Notes on defaults / behavior
 ----------------------------
@@ -83,25 +96,37 @@ Notes on defaults / behavior
 * `--include_H2O` default: **true**.
 * `--exclude_backbone` default: **true**.
 * `--add_linkH` default: **true**.
+* `--ligand_charge` default: **None** (unknown residues counted as 0 unless set).
 
 Dependencies
 ------------
-* Python ≥ 3.9
+* Python ≥ **3.10**   ← uses PEP 604 unions (e.g., `Set[...] | None`)
 * Biopython ≥ 1.80
 * NumPy
+
+Python API
+----------
+* `pdb2pocket(args: argparse.Namespace | None = None)` — main entry point. If `args` is `None`,
+  CLI parsing is used; otherwise the provided `Namespace` is honored.
+* `pdb2pocket_api(...)` — convenience wrapper for direct Python use (builds the `Namespace`
+  for you). Both return a dict: `{'outputs', 'counts', 'charge_summary'}`.
 """
 
 from __future__ import annotations
+
 import argparse
 import logging
-from typing import Dict, List, Set, Tuple, Iterable
 import io as _io
-import numpy as np
 import os
 import re
+from typing import Dict, List, Set, Tuple, Iterable, Any, Optional
 
+import numpy as np
 from Bio import PDB
 from Bio.PDB import NeighborSearch
+
+# Public API
+__all__ = ["pdb2pocket", "pdb2pocket_api"]
 
 # ---------------------------------------------------------------------
 #   Constants
@@ -113,16 +138,68 @@ BACKBONE_ATOMS: Set[str] = {
 # When --exclude_backbone true, remove the full main-chain set:
 BACKBONE_ALL: Set[str] = BACKBONE_ATOMS
 
-AMINO_ACIDS: Set[str] = {
-    "ALA", "ARG", "ASN", "ASP", "CYS", "GLU", "GLN", "GLY", "HIS", "ILE",
-    "LEU", "LYS", "MET", "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL",
-    "SEC", "PYL",
+# Unified amino-acid dictionary: resname -> nominal integer charge
+# (membership checks throughout the code use dictionary keys)
+AMINO_ACIDS: Dict[str, int] = {
+    # --- Standard 20 (L) ---
+    "ALA":  0, "ARG": +1, "ASN":  0, "ASP": -1, "CYS":  0,
+    "GLU": -1, "GLN":  0, "GLY":  0, "HIS":  0, "ILE":  0,
+    "LEU":  0, "LYS": +1, "MET":  0, "PHE":  0, "PRO":  0,
+    "SER":  0, "THR":  0, "TRP":  0, "TYR":  0, "VAL":  0,
 
-    # Non-standard amino acids (e.g., modified residues)
-    "SEP", "TPO", "HIP", "PTR", "ASA", "CIR", "FOR", "MVA", "IIL", "AIB",
-    "HTN", "CSO", "CSD", "CSX", "OCS", "KCX", "MLY", "LLP",
-    "DLY", "HYP", "DPR", "CGA", "DGL", "PCA", "SAR", "NMC", "PFF", "NFA",
-    "MSE", "OMT", "ASH", "HID", "HIE", "CYX"
+    # --- Canonical extras ---
+    "SEC": -1,   # selenocysteine
+    "PYL": +1,   # pyrrolysine
+
+    # --- Protonation / tautomers (Amber/CHARMM style) ---
+    "HIP": +1,   # fully protonated His
+    "HID":  0,   # Nδ-protonated His
+    "HIE":  0,   # Nε-protonated His
+    "ASH":  0,   # neutral Asp
+    "GLH":  0,   # neutral Glu
+    "LYN":  0,   # neutral Lys
+
+    # --- Phosphorylated residues ---
+    "SEP": -2, "TPO": -2, "PTR": -2,
+
+    # --- Cys family ---
+    "CYX":  0,   # disulfide Cys
+    "CSO":  0,   # Cys sulfenic acid
+    "CSD": -1,   # Cys sulfinic acid
+    "CSX":  0,   # generic Cys derivative
+    "OCS": -1,   # cysteic acid
+
+    # --- Lys variants / carboxylation ---
+    "MLY": +1, "LLP": +1, "DLY": +1,
+    "KCX": -1,   # Lysine Nz-Carboxylic Acid
+
+    # --- D isomers (19 residues; Gly is achiral) ---
+    "DAL":  0, "DAR": +1, "DSG": 0, "DAS": -1, "DCY": 0,
+    "DGN":  0, "DGL": -1, "DHI": 0, "DIL":  0, "DLE": 0,
+    "DLY": +1, "MED":  0, "DPN": 0, "DPR":  0, "DSN": 0,
+    "DTH":  0, "DTR":  0, "DTY": 0, "DVA":  0,
+
+    # --- Carboxylation / cyclization / others ---
+    "CGU": -2,   # gamma-carboxy-glutamate
+    "CGA": -1,   # carboxymethylated glutamate
+    "PCA":  0,   # pyroglutamate
+    "MSE":  0,   # selenomethionine
+    "OMT":  0,   # methionine sulfone
+
+    # --- Misc modified residues frequently encountered ---
+    "ASA": 0, "CIR": 0, "FOR": 0, "MVA": 0, "IIL": 0, "AIB": 0, "HTN": 0,
+    "SAR": 0, "NMC": 0, "PFF": 0, "NFA": 0,
+
+    # --- Hydroxyproline ---
+    "HYP": 0,
+}
+
+# Common cationic ions (by residue name) and their formal charges
+METAL_ION: Dict[str, int] = {
+    "LI": +1, "NA": +1, "K":  +1, "RB": +1, "CS": +1, "TL": +1, "AG": +1, "CU1": +1,
+    "MG": +2, "CA": +2, "SR": +2, "BA": +2, "MN": +2, "FE2": +2, "CO": +2, "NI": +2,
+    "CU": +2, "ZN": +2, "CD": +2, "HG": +2, "PB": +2,
+    "FE": +3, "AU3": +3, "AL": +3, "GA": +3, "IN": +3,
 }
 
 DISULFIDE_CUTOFF = 2.5   # Å Sγ–Sγ (SG–SG)
@@ -137,61 +214,111 @@ ResidueKey = Tuple[str, str, int, str, str]
 # ---------------------------------------------------------------------
 
 def str2bool(v: str) -> bool:
+    """Return a boolean for common truthy strings."""
     if isinstance(v, bool):
         return v
     return v.lower() in {"true", "1", "yes", "y"}
 
 
 def parse_args() -> argparse.Namespace:
+    """
+    Parse CLI arguments.
+
+    Returns
+    -------
+    argparse.Namespace
+        Parameters for running the pocket extraction.
+    """
     p = argparse.ArgumentParser(
         description=(
             "Extract a binding pocket around substrate residues (from a PDB or residue IDs), "
             "with biochemically aware truncation and optional link‑H; supports multi‑structure input "
-            "and multi‑MODEL output."
-            )
+            "and multi‑MODEL output. Also logs pocket charge summary."
+        )
     )
 
-    p.add_argument("-i", "--input",   dest="complex_pdb",   required=True,
-                   nargs="+",
-                   metavar="complex.pdb",
-                   help="Protein–substrate complex PDB(s). If multiple, they must have identical atom counts and ordering.")
-    p.add_argument("-c", "--center", dest="substrate_pdb", required=True,
-                   metavar="substrate.pdb | '123,124' | 'A:123,B:456'",
-                   help=("Substrate specification: either a PDB containing exactly the substrate residue(s) "
-                         "or a comma/space‑separated residue list like '123,124' or 'A:123,B:456'. "
-                         "Insertion codes supported: '123A' / 'A:123A'."))
-    p.add_argument("-o", "--output",  dest="output_pdb",    required=False,
-                   nargs="+",
-                   metavar="pocket.pdb",
-                   default=['pocket.pdb'],
-                   help=("Output PDB path(s). Provide one path to write a single multi‑MODEL PDB, "
-                         "or provide N paths where N == number of inputs to write N single‑model PDBs (one per input, in order). "
-                         "Default: pocket.pdb"))
-    p.add_argument("-r", "--radius", type=float, default=2.6,
-                   help="Cutoff (Å): include any residue with any atom within this distance of a substrate atom. (default: 2.6)")
-    p.add_argument("--radius_het2het", type=float, default=0,
-                   help=(
-                        "Cutoff (Å) for substrate–protein hetero‑atom proximity (non‑C/H on both sides); "
-                        "applied independently of --radius. 0 conceptually disables this rule, "
-                        "but is internally treated as 0.001 Å. (default: 0)"
-                        ))
-    p.add_argument("--include_H2O", type=str2bool, default=True,
-                   help="Include waters (HOH/WAT/TIP3/SOL). (default: true)")
-    p.add_argument("--exclude_backbone", type=str2bool, default=True,
-                   help="Delete main‑chain atoms (N, H*, CA, HA*, C, O) from non‑substrate amino acids; PRO/HYP keep N, CA, HA, H*. (default: true)")
-    p.add_argument("--add_linkH", type=str2bool, default=True,
-                   help="Add carbon‑only link‑H at 1.09 Å along cut‑bond directions; appended after a TER as HL/LKH HETATM records. (default: true)")
-    p.add_argument("--selected_resn", dest="selected_resn", required=False, default="",
-                   help=("Comma/space‑separated residue IDs to force‑include (e.g., '123,124', 'A:123,B:456'; "
-                         "insertion codes allowed: '123A' / 'A:123A')."))
-    p.add_argument("-v", "--verbose", action="store_true",
-                   help="Enable INFO logging (default WARNING).")
+    p.add_argument(
+        "-i", "--input", dest="complex_pdb", required=True, nargs="+",
+        metavar="complex.pdb",
+        help="Protein–substrate complex PDB(s). If multiple, they must have identical atom counts and ordering."
+    )
+    p.add_argument(
+        "-c", "--center", dest="substrate_pdb", required=True,
+        metavar="substrate.pdb | '123,124' | 'A:123,B:456'",
+        help=("Substrate specification: either a PDB containing exactly the substrate residue(s) "
+              "or a comma/space‑separated residue list like '123,124' or 'A:123,B:456'. "
+              "Insertion codes supported: '123A' / 'A:123A'.")
+    )
+    p.add_argument(
+        "-o", "--output", dest="output_pdb", required=False, nargs="+",
+        metavar="pocket.pdb", default=['pocket.pdb'],
+        help=("Output PDB path(s). Provide one path to write a single multi‑MODEL PDB, "
+              "or provide N paths where N == number of inputs to write N single‑model PDBs (one per input, in order). "
+              "Default: pocket.pdb")
+    )
+    p.add_argument(
+        "-r", "--radius", type=float, default=2.6,
+        help="Cutoff (Å): include any residue with any atom within this distance of a substrate atom. (default: 2.6)"
+    )
+    p.add_argument(
+        "--radius_het2het", type=float, default=0,
+        help=("Cutoff (Å) for substrate–protein hetero‑atom proximity (non‑C/H on both sides); "
+              "applied independently of --radius. 0 conceptually disables this rule, "
+              "but is internally treated as 0.001 Å. (default: 0)")
+    )
+    p.add_argument(
+        "--include_H2O", type=str2bool, default=True,
+        help="Include waters (HOH/WAT/TIP3/SOL). (default: true)"
+    )
+    p.add_argument(
+        "--exclude_backbone", type=str2bool, default=True,
+        help="Delete main‑chain atoms (N, H*, CA, HA*, C, O) from non‑substrate amino acids; PRO/HYP keep N, CA, HA, H*. (default: true)"
+    )
+    p.add_argument(
+        "--add_linkH", type=str2bool, default=True,
+        help="Add carbon‑only link‑H at 1.09 Å along cut‑bond directions; appended after a TER as HL/LKH HETATM records. (default: true)"
+    )
+    p.add_argument(
+        "--selected_resn", dest="selected_resn", required=False, default="",
+        help=("Comma/space‑separated residue IDs to force‑include (e.g., '123,124', 'A:123,B:456'; "
+              "insertion codes allowed: '123A' / 'A:123A').")
+    )
+    p.add_argument(
+        "--ligand_charge", type=float, default=None,
+        help=("If provided, use this as the **total** charge for residues not present in "
+              "AMINO_ACIDS/METAL_ION within the pocket. "
+              "Distributed equally across those residues, prioritizing unknown substrate residues.")
+    )
+    p.add_argument(
+        "-v", "--verbose", action="store_true",
+        help="Enable INFO logging (default WARNING)."
+    )
     return p.parse_args()
 
 
 def load_structure(path: str, name: str) -> PDB.Structure.Structure:
+    """Load a PDB file into a Biopython Structure object."""
     parser = PDB.PDBParser(QUIET=True)
     return parser.get_structure(name, path)
+
+
+# ---------------------------------------------------------------------
+#   Formatting helpers (for logging / API)
+# ---------------------------------------------------------------------
+
+def _fmt_res_id(res: PDB.Residue.Residue) -> str:
+    """Return a compact residue tag like 'A:123A SER' or '123 SER'."""
+    chain = res.get_parent().id or ""
+    het, resseq, icode = res.id
+    icode_txt = "" if icode == " " else icode
+    chain_txt = f"{chain}:" if chain else ""
+    return f"{chain_txt}{resseq}{icode_txt} {res.get_resname()}"
+
+
+def _fmt_fid(structure, fid: Tuple) -> str:
+    """Format a full-id into a human-friendly residue tag."""
+    res: PDB.Residue.Residue = structure[fid[1]][fid[2]].child_dict[fid[3]]
+    return _fmt_res_id(res)
 
 
 # ---------------------------------------------------------------------
@@ -200,6 +327,7 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
 
 def is_exact_match(lig_atoms: Dict[str, PDB.Vector.Vector],
                    cand: PDB.Residue.Residue) -> bool:
+    """Return True if candidate residue matches ligand atom names and positions within EXACT_EPS."""
     for name, vec in lig_atoms.items():
         if name not in cand:
             return False
@@ -209,6 +337,7 @@ def is_exact_match(lig_atoms: Dict[str, PDB.Vector.Vector],
 
 
 def find_substrate_residues(complex_struct, substrate_struct) -> List[PDB.Residue.Residue]:
+    """Find substrate residues in the complex by **exact coordinate match** to a substrate PDB."""
     substrate_res_list = list(substrate_struct.get_residues())
     matched: List[PDB.Residue.Residue] = []
     for lig in substrate_res_list:
@@ -221,13 +350,13 @@ def find_substrate_residues(complex_struct, substrate_struct) -> List[PDB.Residu
                 matched.append(cand)
                 break
         else:
-            # include chain ID and insertion code for easier debugging
             chain_id = lig.get_full_id()[2] if len(lig.get_full_id()) > 2 else ""
             resseq = lig.id[1]
             icode = lig.id[2] if len(lig.id) > 2 else " "
             icode_str = "" if icode == " " else icode
             raise ValueError(
-                f"Exact match not found for substrate residue {lig_name} chain {chain_id} {resseq}{icode_str}")
+                f"Exact match not found for substrate residue {lig_name} chain {chain_id} {resseq}{icode_str}"
+            )
     return matched
 
 
@@ -253,7 +382,6 @@ def _parse_res_tokens(spec: str) -> List[Tuple[str | None, int, str | None]]:
             raise ValueError(
                 f"Invalid residue specifier '{tok}'. Use '123', '123A', 'A:123', or 'A:123A'."
             )
-        # Note: accept long chain IDs as-is; Biopython chains are keyed by .id
         chain = m.group("chain")
         resseq = int(m.group("resseq"))
         icode = m.group("icode") or None
@@ -264,8 +392,15 @@ def _parse_res_tokens(spec: str) -> List[Tuple[str | None, int, str | None]]:
 def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Residue]:
     """
     Resolve a comma/space-separated residue list into residues within the complex.
-    - Chain may be omitted (matches all chains).
-    - Insertion code may be omitted (matches any insertion code for that resseq).
+
+    Matching rules
+    --------------
+    * Chain may be omitted (matches all chains).
+    * Insertion code may be omitted (matches any insertion code for that resseq).
+
+    Returns
+    -------
+    list[Bio.PDB.Residue.Residue]
     """
     targets = _parse_res_tokens(spec)
     found: List[PDB.Residue.Residue] = []
@@ -278,13 +413,11 @@ def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Resi
                 if chain_req is not None and chain.id != chain_req:
                     continue
                 for res in chain.get_residues():
-                    # res.id: (hetfield, resseq, icode)
                     _, resseq, icode = res.id
                     if resseq != resseq_req:
                         continue
                     if icode_req is not None and icode != icode_req:
                         continue
-                    # If icode not specified, accept any icode for that number
                     fid = res.get_full_id()
                     if fid not in seen:
                         seen.add(fid)
@@ -299,13 +432,10 @@ def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Resi
 
 
 def resolve_substrate_residues(complex_struct, center_spec: str) -> List[PDB.Residue.Residue]:
-    """
-    Determine substrate residues from a PDB path or residue-ID list.
-    """
+    """Determine substrate residues from a PDB path or residue-ID list."""
     if os.path.exists(center_spec):
         substrate_struct = load_structure(center_spec, "substrate")
         return find_substrate_residues(complex_struct, substrate_struct)
-    # Otherwise interpret as residue-ID list
     return find_substrate_by_idspec(complex_struct, center_spec)
 
 
@@ -318,7 +448,10 @@ def are_peptide_adjacent(prev_res: PDB.Residue.Residue,
                          max_cn_dist: float = 1.9) -> bool:
     """
     Return True if prev_res—next_res are peptide-bond adjacent based on C(prev)–N(next) distance.
-    This guards against TER-crossing when chain IDs are blank (single chain bucket).
+
+    Notes
+    -----
+    Guards against TER-crossing when chain IDs are blank (single chain bucket).
     """
     if prev_res.get_resname() not in AMINO_ACIDS or next_res.get_resname() not in AMINO_ACIDS:
         return False
@@ -338,11 +471,14 @@ def are_peptide_adjacent(prev_res: PDB.Residue.Residue,
 def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue],
                     r_as: float, r_het: float, include_h2o: bool) -> Tuple[Set[Tuple], Set[Tuple]]:
     """
-    Return:
-      - selected_ids: Set of residue full-ids to output
-      - backbone_contact_ids: Subset whose inclusion had **any backbone atom**
-        (N, H*, CA, HA*, C, O, OXT) within r_as or r_het of a substrate atom.
-        (Waters ignored)
+    Select pocket residues around the substrate.
+
+    Returns
+    -------
+    (selected_ids, backbone_contact_ids)
+      selected_ids : set of residue full-ids to output
+      backbone_contact_ids : subset with any **backbone atom** within r_as or r_het of a substrate atom.
+                             (Waters ignored)
     """
     substrate_atoms = [a for lig in substrate_res_list for a in lig]
     substrate_het = [a for a in substrate_atoms if a.element not in ("C", "H")]
@@ -383,6 +519,7 @@ def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue
 
 def augment_disulfides(structure, selected_ids: Set[Tuple],
                        cutoff: float = DISULFIDE_CUTOFF):
+    """Include Cys–Cys disulfide partners if either residue is selected (SG–SG ≤ cutoff)."""
     sg_atoms = [r["SG"] for r in structure.get_residues()
                 if r.get_resname() in {"CYS", "CYX"} and "SG" in r]
 
@@ -408,10 +545,12 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
     """
     Ensure that if a selected PRO is not at the N-terminus, the immediately
     preceding (N-side) amino-acid residue is also selected.
+
+    Notes
+    -----
     Uses peptide adjacency (C–N ≤ 1.9 Å) to avoid crossing TER boundaries.
     """
     added = 0
-    # Work on a snapshot since we may mutate selected_ids
     for fid in list(selected_ids):
         model_id, chain_id, res_id = fid[1], fid[2], fid[3]
         res: PDB.Residue.Residue = structure[model_id][chain_id].child_dict[res_id]
@@ -419,12 +558,10 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
             continue
         chain = structure[model_id][chain_id]
         residues: List[PDB.Residue.Residue] = list(chain.get_residues())
-        # Find the index of res within the chain
         try:
             idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
         except StopIteration:
             continue
-        # First previous amino-acid in file order
         prev_res = None
         for j in range(idx - 1, -1, -1):
             rj = residues[j]
@@ -432,9 +569,9 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple]):
                 prev_res = rj
                 break
         if prev_res is None:
-            continue  # PRO at file-beginning or no previous AA
+            continue
         if not are_peptide_adjacent(prev_res, res):
-            continue  # Not peptide-adjacent → treat as N-terminus
+            continue
         prev_fid = prev_res.get_full_id()
         if prev_fid not in selected_ids:
             selected_ids.add(prev_fid)
@@ -452,14 +589,15 @@ def augment_backbone_contact_neighbors(structure,
                                        backbone_contact_ids: Set[Tuple],
                                        substrate_ids: Set[Tuple]) -> Tuple[Set[Tuple], Set[Tuple]]:
     """
-    For residues (non-substrate) that had any **backbone atom** within the selection
-    radii, include their immediate N- and C-side amino-acid neighbors **only if
-    peptide-bond adjacent**. If a side has no peptide-adjacent neighbor (true
-    terminus; e.g., separated by TER), mark the residue to **keep** the respective
-    terminal atoms (N/H* for N-terminus; C/O/OXT for C-terminus).
+    If a non-substrate residue had **any backbone atom** within selection radii,
+    include its immediate N- and C-side amino-acid neighbors **only if peptide-bond adjacent**.
 
-    Returns:
-      keep_ncap_ids, keep_ccap_ids  (sets of fids whose terminal caps must be preserved)
+    If a side has no peptide-adjacent neighbor (true terminus; e.g., separated by TER),
+    mark the residue to **keep** the respective terminal atoms (N/H* for N-terminus; C/O/OXT for C-terminus).
+
+    Returns
+    -------
+    keep_ncap_ids, keep_ccap_ids : sets of full-ids whose terminal caps must be preserved
     """
     keep_ncap_ids: Set[Tuple] = set()
     keep_ccap_ids: Set[Tuple] = set()
@@ -480,7 +618,7 @@ def augment_backbone_contact_neighbors(structure,
 
         cur_res = residues[idx]
 
-        # previous amino-acid (file order first AA) — require peptide adjacency
+        # previous amino-acid — require peptide adjacency
         prev_res = None
         for j in range(idx - 1, -1, -1):
             rj = residues[j]
@@ -523,7 +661,7 @@ def augment_backbone_contact_neighbors(structure,
 # ---------------------------------------------------------------------
 
 def continuous_segments(sorted_ids: List[Tuple]):
-    """(kept for compatibility; unused in TER-aware segmentation below)"""
+    """(Kept for compatibility; unused in TER-aware segmentation below.)"""
     segs, cur, prev = [], [], None
     for fid in sorted_ids:
         idx = fid[3][1]
@@ -542,7 +680,13 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                        exclude_backbone: bool,
                        keep_ncap_ids: Set[Tuple] | None = None,
                        keep_ccap_ids: Set[Tuple] | None = None) -> Dict[Tuple, Set[str]]:
-    """Return a mapping full-id → atoms to delete."""
+    """
+    Decide which atoms to delete (truncation). Never delete substrate atoms.
+
+    Returns
+    -------
+    dict[full-id -> set(atom_names_to_delete)]
+    """
     keep_ncap_ids = keep_ncap_ids or set()
     keep_ccap_ids = keep_ccap_ids or set()
 
@@ -625,12 +769,7 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                     to_remove = BACKBONE_ALL
                 skip.setdefault(fid, set()).update(to_remove)
 
-        # -------------------------------------------------------------
-        # PRO adjacency preservation (backbone-capping side):
-        # If a selected PRO has its N-side neighbor also selected,
-        # retain that neighbor's carbonyl C and O/OXT so the peptide
-        # bond to PRO–N is kept (no N-based link-H needed).
-        # -------------------------------------------------------------
+        # Preserve peptide carbonyl on the N-side neighbor of PRO
         for fid in selected_ids:
             res = structure[fid[1]][fid[2]].child_dict[fid[3]]
             if res.get_resname() != "PRO":
@@ -641,7 +780,6 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                 idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
             except StopIteration:
                 continue
-            # nearest previous amino-acid residue in file order
             prev_res = None
             for j in range(idx - 1, -1, -1):
                 rj = residues[j]
@@ -650,22 +788,16 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
                     break
             if prev_res is None:
                 continue
-            # require peptide adjacency for preservation rule
             if not are_peptide_adjacent(prev_res, res):
                 continue
             prev_fid = prev_res.get_full_id()
             if prev_fid in selected_ids:
                 sk = skip.setdefault(prev_fid, set())
-                # Ensure peptide carbonyl stays
                 for nm in ("C", "O", "OXT"):
                     if nm in sk:
                         sk.remove(nm)
 
-    # ---------------------------------------------------------------------
-    #   PRO adjacency preservation (CA always on N-side neighbor)
-    #   This must be independent of --exclude_backbone.
-    #   Also require peptide adjacency to avoid TER crossing.
-    # ---------------------------------------------------------------------
+    # Always keep CA on the N-side neighbor of PRO (independent of --exclude_backbone)
     for fid in selected_ids:
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         if res.get_resname() != "PRO":
@@ -676,7 +808,6 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
             idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
         except StopIteration:
             continue
-        # nearest previous amino-acid residue
         prev_res = None
         for j in range(idx - 1, -1, -1):
             rj = residues[j]
@@ -690,7 +821,6 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
         prev_fid = prev_res.get_full_id()
         if prev_fid in selected_ids:
             sk = skip.setdefault(prev_fid, set())
-            # Always keep CA for the N-side neighbor of PRO
             if "CA" in sk:
                 sk.remove("CA")
 
@@ -698,24 +828,28 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
 
 
 def _atom_present_in_output(res: PDB.Residue.Residue, name: str, skip_set: Set[str]) -> bool:
-    """Return True if atom exists in original residue AND is not marked for deletion."""
+    """True if the atom exists originally AND is not marked for deletion."""
     return (name in res) and (name not in skip_set)
 
 def _atom_removed_by_truncation(res: PDB.Residue.Residue, name: str, skip_set: Set[str]) -> bool:
-    """Return True if atom exists in original residue AND is marked for deletion."""
+    """True if the atom exists originally AND is marked for deletion."""
     return (name in res) and (name in skip_set)
 
 def compute_linkH_atoms(structure,
                         selected_ids: Set[Tuple],
                         skip_map: Dict[Tuple, Set[str]]) -> List[Tuple[float, float, float]]:
     """
-    Identify severed bonds created by truncation and compute link-H coordinates.
+    Identify severed bonds created by truncation and compute link‑H coordinates.
 
-    Rules (simple, limited cases as requested):
-      - Normal residues: CB→CA, CA→N, CA→C
-      - PRO/HYP:         CA→C   (carbon-only link-H)
-    Parent atom **must be Carbon**; H is placed along (parent → removed_partner)
-    at **1.09 Å**.
+    Rules
+    -----
+    * Normal residues: place H along **CB→CA**, **CA→N**, **CA→C** if partner was removed.
+    * PRO/HYP: place H along **CA→C** only.
+    * Parent atom **must be Carbon**; H is placed along (parent → removed_partner) at **1.09 Å**.
+
+    Returns
+    -------
+    list of (x, y, z) coordinates for link‑H atoms
     """
     link_coords: List[Tuple[float, float, float]] = []
 
@@ -735,7 +869,6 @@ def compute_linkH_atoms(structure,
             parent = res[parent_name]
             partner = res[partner_name]
             parent_elem = (parent.element or parent.get_name()[0]).upper()
-            # Restrict to carbon-only link-H placement
             if parent_elem != "C":
                 return
             v = np.array(partner.get_coord(), dtype=float) - np.array(parent.get_coord(), dtype=float)
@@ -748,17 +881,17 @@ def compute_linkH_atoms(structure,
             link_coords.append((float(h[0]), float(h[1]), float(h[2])))
 
         if resname in {"PRO", "HYP"}:
-            # For PRO/HYP, only carbon-based placement remains
             _add_if_cut("CA", "C")
         else:
-            # Normal residues
-            _add_if_cut("CB", "CA")  # side-chain tether when backbone removed
-            _add_if_cut("CA", "N")   # N-terminus cap removal
-            _add_if_cut("CA", "C")   # C-terminus cap removal
+            _add_if_cut("CB", "CA")
+            _add_if_cut("CA", "N")
+            _add_if_cut("CA", "C")
 
     return link_coords
 
+
 def _max_serial_from_pdb_text(pdb_text: str) -> int:
+    """Find the maximum atom serial number in PDB text."""
     max_serial = 0
     for line in pdb_text.splitlines():
         if line.startswith("ATOM") or line.startswith("HETATM"):
@@ -770,24 +903,25 @@ def _max_serial_from_pdb_text(pdb_text: str) -> int:
                 continue
     return max_serial
 
+
 def _format_linkH_block(link_coords: List[Tuple[float, float, float]],
                         start_serial: int,
                         chain_id: str = "L") -> str:
     """
-    Format a contiguous HETATM block for link-H atoms.
-    - Atom name: HL
-    - Residue name: LKH
-    - Chain: chain_id (default 'L')
-    - Residue numbers: 1..N (one pseudo-residue per H, simple & robust)
+    Format a contiguous HETATM block for link‑H atoms.
+
+    Conventions
+    -----------
+    * Atom name: HL
+    * Residue name: LKH
+    * Chain: chain_id (default 'L')
+    * Residue numbers: 1..N (one pseudo‑residue per H)
     """
     lines: List[str] = []
     serial = start_serial
     resseq = 1
     for (x, y, z) in link_coords:
         serial += 1
-        # PDB HETATM formatting (simple, widely compatible)
-        # Columns: Record(1-6) Serial(7-11) ' ' Name(13-16) ' ' ResName(18-20) ' ' Chain(22) ResSeq(23-26)
-        #          x(31-38) y(39-46) z(47-54) Occ(55-60) B(61-66) Element(77-78)
         line = (
             f"HETATM{serial:5d} "
             f"{'HL':>4s} "
@@ -804,36 +938,153 @@ def _format_linkH_block(link_coords: List[Tuple[float, float, float]],
 
 
 # ---------------------------------------------------------------------
-#   PDB writer helper
+#   Charge calculation & logging
 # ---------------------------------------------------------------------
-class AS_Select(PDB.Select):
-    def __init__(self, selected_ids: Set[Tuple], skip_map: Dict[Tuple, Set[str]]):
-        self.ids = selected_ids
-        self.skip = skip_map
 
-    def accept_residue(self, residue):
-        return residue.get_full_id() in self.ids
-
-    def accept_atom(self, atom):
-        fid = atom.get_parent().get_full_id()
-        return atom.get_name() not in self.skip.get(fid, set())
-
-
-# =========================== NEW (multi-structure) ===========================
-#   Cross-structure helpers and multi-model driver
-# ============================================================================
+def _sorted_fids_by_file_order(structure, fids: Iterable[Tuple]) -> List[Tuple]:
+    """Sort full-ids by file order using a residue index map."""
+    order: Dict[Tuple, int] = {}
+    idx = 0
+    for model in structure:
+        for chain in model:
+            for res in chain.get_residues():
+                order[res.get_full_id()] = idx
+                idx += 1
+    return sorted(set(fids), key=lambda fid: order.get(fid, 10**12))
 
 def _residue_key_from_res(res: PDB.Residue.Residue) -> ResidueKey:
+    """Build a cross-structure residue key from a residue."""
     chain_id = res.get_parent().id
     hetflag, resseq, icode = res.id
     icode_str = icode if icode != " " else ""
     return (chain_id, hetflag, int(resseq), icode_str, res.get_resname())
 
 def _residue_key_from_fid(structure, fid: Tuple) -> ResidueKey:
+    """Build a cross-structure residue key from a full-id."""
     res = structure[fid[1]][fid[2]].child_dict[fid[3]]
     return _residue_key_from_res(res)
 
+def compute_charge_summary(structure,
+                           selected_ids: Set[Tuple],
+                           substrate_ids: Set[Tuple],
+                           ligand_charge: Optional[float] = None) -> Dict[str, Any]:
+    """
+    Compute pocket charge summary.
+
+    Args
+    ----
+    structure : Bio.PDB.Structure.Structure
+        The (first) structure to evaluate.
+    selected_ids : set[tuple]
+        Residues included in the pocket.
+    substrate_ids : set[tuple]
+        Residues designated as substrate.
+    ligand_charge : float | None
+        Total charge to assign across **unknown residues** (not in AMINO_ACIDS/METAL_ION).
+        Preference is given to unknown substrate residues; if none exist, the charge is
+        equally distributed over all unknown residues.
+
+    Returns
+    -------
+    dict with keys:
+      - total_charge : float
+      - protein_charge : float               (net charge from amino acids in pocket)
+      - ligand_total_charge : float          (net charge from unknown residues/ligands)
+      - ion_total_charge : float             (sum of ion charges)
+      - ion_charges : list[(str tag, float)] (each ion printed individually)
+      - per_residue : list[(str tag, float charge)]      # kept for API compatibility
+      - per_residue_map : dict[ResidueKey -> float]      # kept for API compatibility
+    """
+    per_map: Dict[ResidueKey, float] = {}
+    aa_charge = 0.0
+    total = 0.0
+
+    fids_in_order = _sorted_fids_by_file_order(structure, selected_ids)
+
+    # First pass: dictionary/ion/water charges; collect unknowns and ions
+    unknown_fids: List[Tuple] = []
+    unknown_substrate_fids: List[Tuple] = []
+    ion_entries: List[Tuple[str, float]] = []
+
+    for fid in fids_in_order:
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        rn = res.get_resname().upper()
+        key = _residue_key_from_res(res)
+        if rn in WATER_NAMES:
+            q = 0.0
+        elif rn in AMINO_ACIDS:
+            q = float(AMINO_ACIDS[rn])
+            aa_charge += q
+        elif rn in METAL_ION:
+            q = float(METAL_ION[rn])
+            ion_entries.append((_fmt_fid(structure, fid), q))
+        else:
+            q = 0.0
+            unknown_fids.append(fid)
+            if fid in substrate_ids:
+                unknown_substrate_fids.append(fid)
+        per_map[key] = q
+        total += q
+
+    # Second pass: ligand_charge override for unknown residues (if any)
+    if ligand_charge is not None:
+        targets = unknown_substrate_fids if unknown_substrate_fids else unknown_fids
+        if targets:
+            per_res_val = float(ligand_charge) / float(len(targets))
+            for fid in targets:
+                key = _residue_key_from_fid(structure, fid)
+                per_map[key] = per_res_val
+            total = sum(per_map.values())
+            aa_charge = sum(q for k, q in per_map.items() if k[4] in AMINO_ACIDS)
+
+    # Net ligand and ion charges
+    unknown_keys = {_residue_key_from_fid(structure, fid) for fid in unknown_fids}
+    ligand_total = sum(per_map[k] for k in unknown_keys)
+    ion_total = sum(q for _, q in ion_entries)
+
+    # Prepare ordered list for logging/return (kept for API compatibility)
+    per_list: List[Tuple[str, float]] = []
+    for fid in fids_in_order:
+        key = _residue_key_from_fid(structure, fid)
+        per_list.append((_fmt_fid(structure, fid), float(per_map[key])))
+
+    return {
+        "total_charge": float(total),
+        "protein_charge": float(aa_charge),
+        "ligand_total_charge": float(ligand_total),
+        "ion_total_charge": float(ion_total),
+        "ion_charges": [(tag, float(q)) for tag, q in ion_entries],
+        "per_residue": per_list,
+        "per_residue_map": per_map,
+    }
+
+def log_charge_summary(prefix: str,
+                       summary: Dict[str, Any]):
+    """Emit concise charge summary logs."""
+    total = summary["total_charge"]
+    protein = summary["protein_charge"]
+    ligand = summary.get("ligand_total_charge", 0.0)
+    ion_list: List[Tuple[str, float]] = summary.get("ion_charges", [])
+    ion_total = summary.get("ion_total_charge", sum(q for _, q in ion_list))
+
+    logging.info("%s Net protein charge: %+g", prefix, protein)
+    logging.info("%s Net ligand charge: %+g", prefix, ligand)
+    if ion_list:
+        logging.info("%s Ion charges (each):", prefix)
+        for tag, q in ion_list:
+            logging.info("  %s  ->  %+g", tag, q)
+        logging.info("%s Net ion charge: %+g", prefix, ion_total)
+    else:
+        logging.info("%s Ion charges: (none)", prefix)
+    logging.info("%s Total pocket charge: %+g", prefix, total)
+
+
+# =========================== Cross-structure helpers ===========================
+#   Multi-model driver utilities
+# ==============================================================================
+
 def _build_key_maps(structure) -> Tuple[Dict[ResidueKey, Tuple], Dict[Tuple, ResidueKey]]:
+    """Create maps between ResidueKey and full-id for a structure."""
     key2fid: Dict[ResidueKey, Tuple] = {}
     fid2key: Dict[Tuple, ResidueKey] = {}
     for model in structure:
@@ -846,6 +1097,7 @@ def _build_key_maps(structure) -> Tuple[Dict[ResidueKey, Tuple], Dict[Tuple, Res
     return key2fid, fid2key
 
 def _keys_to_fids(structure, keys: Iterable[ResidueKey]) -> Set[Tuple]:
+    """Translate a set of ResidueKeys into full-ids for this structure."""
     key2fid, _ = _build_key_maps(structure)
     fids: Set[Tuple] = set()
     missing: List[ResidueKey] = []
@@ -860,19 +1112,22 @@ def _keys_to_fids(structure, keys: Iterable[ResidueKey]) -> Set[Tuple]:
     return fids
 
 def _fids_to_keys(structure, fids: Iterable[Tuple]) -> Set[ResidueKey]:
+    """Translate a set of full-ids into ResidueKeys."""
     return {_residue_key_from_fid(structure, fid) for fid in fids}
 
 def _substrate_residues_for_structs(structs: List[PDB.Structure.Structure],
                                     center_spec: str) -> List[List[PDB.Residue.Residue]]:
     """
     Resolve substrate residues per structure.
-    - If center_spec is a PDB path: exact-match on the first structure only, then
-      propagate to others by residue-ID list derived from the first match.
-    - If center_spec is an ID list: apply to all.
+
+    Behavior
+    --------
+    * If `center_spec` is a PDB path: exact‑match on the first structure only,
+      then propagate to others by a residue‑ID list derived from the first match.
+    * If `center_spec` is an ID list: apply to all structures.
     """
     if os.path.exists(center_spec):
         sub_first = resolve_substrate_residues(structs[0], center_spec)
-        # derive an ID-spec string from the first match to reuse on others
         tokens = []
         for res in sub_first:
             chain = res.get_parent().id
@@ -889,13 +1144,12 @@ def _substrate_residues_for_structs(structs: List[PDB.Structure.Structure],
             out.append(find_substrate_by_idspec(st, idspec))
         return out
     else:
-        # ID list mode for all structures
         return [find_substrate_by_idspec(st, center_spec) for st in structs]
 
 def _disulfide_partner_keys(structure, candidate_keys: Set[ResidueKey],
                             cutoff: float = DISULFIDE_CUTOFF) -> Set[ResidueKey]:
+    """Return ResidueKeys of disulfide partners to include for any selected CYS/CYX."""
     key2fid, _ = _build_key_maps(structure)
-    # Build list of SG atoms with their residue keys
     sg_atoms: List[PDB.Atom.Atom] = []
     res_of_atom: Dict[PDB.Atom.Atom, ResidueKey] = {}
     for res in structure.get_residues():
@@ -918,7 +1172,7 @@ def _disulfide_partner_keys(structure, candidate_keys: Set[ResidueKey],
     return add
 
 def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
-    """Ensure same atom count and ordering across all input structures."""
+    """Ensure the same atom count and ordering across all input structures."""
     def signature(st: PDB.Structure.Structure) -> List[str]:
         sig: List[str] = []
         for model in st:
@@ -935,7 +1189,6 @@ def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
         sigi = signature(structs[i])
         if len(sigi) != len(sig0):
             raise ValueError(f"[multi] Atom count mismatch between input #1 and input #{i+1}: {len(sig0)} vs {len(sigi)}")
-        # quick scan first/last 10 for speed; fall back to full compare on mismatch
         check_pairs = [(0, min(10, len(sig0))),
                        (max(0, len(sig0)-10), len(sig0))]
         mismatch = False
@@ -944,41 +1197,30 @@ def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
                 mismatch = True
                 break
         if mismatch and sig0 != sigi:
-            # full compare confirms mismatch
             raise ValueError(f"[multi] Atom order mismatch between input #1 and input #{i+1}.")
 
 
 def _strip_trailing_END(text: str) -> str:
+    """Remove trailing 'END' lines and ensure a final newline."""
     lines = [ln for ln in text.splitlines() if ln.strip() != "END"]
     out = "\n".join(lines)
     if not out.endswith("\n"):
         out += "\n"
     return out
 
-def _sorted_fids_by_file_order(structure, fids: Iterable[Tuple]) -> List[Tuple]:
-    # Sort full-ids by file order using an index map over the chain sequence
-    order: Dict[Tuple, int] = {}
-    idx = 0
-    for model in structure:
-        for chain in model:
-            for res in chain.get_residues():
-                for at in res:
-                    # Using residue order only; atoms not needed for fid order, but we count residues by first encounter
-                    pass
-                order[res.get_full_id()] = idx
-                idx += 1
-    return sorted(set(fids), key=lambda fid: order.get(fid, 10**12))
 
 def _compute_linkH_defs(structure,
                         selected_ids: Set[Tuple],
                         skip_map: Dict[Tuple, Set[str]]) -> List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]]:
     """
-    Deterministic list of link-H definitions and coordinates.
-    Returns list of ((ResidueKey, cut_type), (x,y,z)), with cut_type in {"CB-CA","CA-N","CA-C"}.
+    Deterministic list of link‑H definitions and coordinates.
+
+    Returns
+    -------
+    list of ((ResidueKey, cut_type), (x, y, z)), where cut_type ∈ {"CB-CA","CA-N","CA-C"}.
     Ordering is by residue file order, then by cut_type in the sequence above.
     """
     out: List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]] = []
-    # Deterministic residue order
     for fid in _sorted_fids_by_file_order(structure, selected_ids):
         res: PDB.Residue.Residue = structure[fid[1]][fid[2]].child_dict[fid[3]]
         if res.get_resname() in WATER_NAMES:
@@ -1014,16 +1256,23 @@ def _compute_linkH_defs(structure,
     return out
 
 
-def pdb2pocket_multi(args: argparse.Namespace):
+def pdb2pocket_multi(args: argparse.Namespace, api=False) -> Dict[str, Any]:
     """
-    Multi-structure driver:
-      - Load all input PDBs, verify identical atom order.
-      - Select residues per model, OR-unify residue keys and backbone-contact keys.
-      - OR-unify disulfide partners, neighbor augmentation, PRO-adjacency.
-      - Build unified selection and cap-keep flags, then produce skip maps per model.
-      - Verify link-H targets/order一致 across models; write multi-MODEL PDB
-        or, if per-file outputs are given (len(output)==len(input)), write
-        one single-model PDB per input in order.
+    Multi‑structure driver.
+
+    Args
+    ----
+    args : argparse.Namespace
+        Parsed CLI arguments (or equivalent) controlling selection, truncation, outputs.
+
+    Returns
+    -------
+    dict
+        {
+          'outputs': List[str],
+          'counts': List[{'raw_atoms': int, 'kept_atoms': int}],  # per model
+          'charge_summary': {...},  # computed on model #1
+        }
     """
     paths: List[str] = args.complex_pdb
     names = [f"complex{i+1}" for i in range(len(paths))]
@@ -1074,10 +1323,10 @@ def pdb2pocket_multi(args: argparse.Namespace):
             sel_ids = _keys_to_fids(st, union_sel_keys)
             bb_ids = _keys_to_fids(st, union_bb_contact_keys & _fids_to_keys(st, sel_ids))
             sub_ids = {r.get_full_id() for r in subs}
-            before = set(sel_ids)
-            kn_fids, kc_fids = augment_backbone_contact_neighbors(st, sel_ids, bb_ids, sub_ids)
+            _ = augment_backbone_contact_neighbors(st, sel_ids, bb_ids, sub_ids)
             after_keys = _fids_to_keys(st, sel_ids)
             added_neighbor_union |= (after_keys - union_sel_keys)
+            kn_fids, kc_fids = augment_backbone_contact_neighbors(st, sel_ids, bb_ids, sub_ids)
             keep_ncap_union |= _fids_to_keys(st, kn_fids)
             keep_ccap_union |= _fids_to_keys(st, kc_fids)
         if added_neighbor_union:
@@ -1089,7 +1338,6 @@ def pdb2pocket_multi(args: argparse.Namespace):
     pro_prev_add_union: Set[ResidueKey] = set()
     for st in structs:
         sel_ids = _keys_to_fids(st, union_sel_keys)
-        before = set(sel_ids)
         augment_proline_prev_neighbor(st, sel_ids)
         added = _fids_to_keys(st, sel_ids) - union_sel_keys
         pro_prev_add_union |= added
@@ -1113,12 +1361,11 @@ def pdb2pocket_multi(args: argparse.Namespace):
         skip_map = mark_atoms_to_skip(st, sel_fids, sub_ids, args.exclude_backbone, kn_fids, kc_fids)
         skip_maps_per_struct.append(skip_map)
 
-    # ==== Compute link-H definitions for each model and ensure identical targets/order ====
+    # ==== Compute link‑H definitions for each model and ensure identical targets/order ====
     linkdefs_per_struct: List[List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]]] = []
     for st, sel_fids, skip_map in zip(structs, selected_ids_per_struct, skip_maps_per_struct):
         linkdefs = _compute_linkH_defs(st, sel_fids, skip_map)
         linkdefs_per_struct.append(linkdefs)
-    # Reference target list (keys only)
     ref_targets = [ld[0] for ld in linkdefs_per_struct[0]]
     for i in range(1, len(linkdefs_per_struct)):
         targets_i = [ld[0] for ld in linkdefs_per_struct[i]]
@@ -1137,19 +1384,31 @@ def pdb2pocket_multi(args: argparse.Namespace):
 
     io = PDB.PDBIO()
     model_texts: List[str] = []
+    model_counts: List[Dict[str, int]] = []
+
     for m, (st, sel_fids, skip_map) in enumerate(zip(structs, selected_ids_per_struct, skip_maps_per_struct), start=1):
         io.set_structure(st)
         buf = _io.StringIO()
         io.save(buf, AS_Select(sel_fids, skip_map))
         main_text = _strip_trailing_END(buf.getvalue())
 
-        # Append TER + link-H block for this model
+        # Atom-count diagnostics
+        raw_atoms = sum(len(st[f[1]][f[2]].child_dict[f[3]]) for f in sel_fids)
+        kept_atoms = sum(
+            1 for fid in sel_fids
+            for a in st[fid[1]][fid[2]].child_dict[fid[3]]
+            if a.get_name() not in skip_map.get(fid, set())
+        )
+        logging.info("[pdb2pocket:multi] Raw atoms (model %d): %d", m, raw_atoms)
+        logging.info("[pdb2pocket:multi] Atoms after truncation (model %d): %d", m, kept_atoms)
+        model_counts.append({"raw_atoms": raw_atoms, "kept_atoms": kept_atoms})
+
+        # Append TER + link‑H block (honor --add_linkH)
         link_coords = [coord for (_, coord) in linkdefs_per_struct[m-1]]
-        if link_coords:
+        if args.add_linkH and link_coords:
             if not main_text.endswith("\n"):
                 main_text += "\n"
             parts = [main_text]
-            # Avoid double TER if already present at end:
             last_line = main_text.splitlines()[-1].strip() if main_text.strip() else ""
             if last_line != "TER":
                 parts.append("TER\n")
@@ -1159,8 +1418,8 @@ def pdb2pocket_multi(args: argparse.Namespace):
 
         model_texts.append(main_text)
 
+    outputs: List[str] = []
     if per_file_outputs:
-        # Write one single-model PDB per input, corresponding order
         for idx, text in enumerate(model_texts):
             content = text
             if not content.endswith("\n"):
@@ -1169,9 +1428,9 @@ def pdb2pocket_multi(args: argparse.Namespace):
             out_path = args.output_pdb[idx]
             with open(out_path, "w") as fh:
                 fh.write(content)
+            outputs.append(out_path)
             logging.info("[pdb2pocket:multi] Single‑model pocket saved to %s", out_path)
     else:
-        # Compose a single multi‑MODEL PDB
         buf_models: List[str] = []
         for m, text in enumerate(model_texts, start=1):
             model_block = []
@@ -1184,15 +1443,65 @@ def pdb2pocket_multi(args: argparse.Namespace):
             for blk in buf_models:
                 fh.write(blk)
             fh.write("END\n")
+        outputs.append(out_path)
         logging.info("[pdb2pocket:multi] Multi‑MODEL pocket saved to %s", out_path)
 
+    # ==== Charge summary (first model only) ====
+    charge_summary = compute_charge_summary(
+        structs[0],
+        selected_ids_per_struct[0],
+        substrate_idsets_per_struct[0],
+        getattr(args, "ligand_charge", None)
+    )
+    log_charge_summary("[pdb2pocket:multi]", charge_summary)
+
+    if api==True:
+        return {
+            "outputs": outputs,
+            "counts": model_counts,
+            "charge_summary": charge_summary,
+        }
+    else:
+        return
+
 
 # ---------------------------------------------------------------------
-#   Main driver (single or multi)
+#   PDB writer helper
+# ---------------------------------------------------------------------
+class AS_Select(PDB.Select):
+    """Biopython Select subclass that filters residues/atoms according to skip map."""
+    def __init__(self, selected_ids: Set[Tuple], skip_map: Dict[Tuple, Set[str]]):
+        self.ids = selected_ids
+        self.skip = skip_map
+
+    def accept_residue(self, residue):
+        return residue.get_full_id() in self.ids
+
+    def accept_atom(self, atom):
+        fid = atom.get_parent().get_full_id()
+        return atom.get_name() not in self.skip.get(fid, set())
+
+
+# ---------------------------------------------------------------------
+#   Main driver (single or multi) — CLI or API
 # ---------------------------------------------------------------------
 
-def pdb2pocket():
-    args = parse_args()
+def pdb2pocket(args: argparse.Namespace | None = None, api=False) -> Dict[str, Any]:
+    """
+    Run from CLI (args=None → parse_args()) or as an API with a pre-built Namespace.
+
+    Args
+    ----
+    args : argparse.Namespace | None
+        If None, parse CLI args. Otherwise, use the provided Namespace.
+
+    Returns
+    -------
+    dict
+        { 'outputs', 'counts', 'charge_summary' }
+    """
+    if args is None:
+        args = parse_args()
 
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
@@ -1204,7 +1513,7 @@ def pdb2pocket():
     if args.radius_het2het == 0.0:
         args.radius_het2het = 0.001
 
-    # Single-structure (legacy) path
+    # Single-structure path
     if len(args.complex_pdb) == 1:
         complex_struct = load_structure(args.complex_pdb[0], "complex")
 
@@ -1220,7 +1529,7 @@ def pdb2pocket():
             args.include_H2O
         )
 
-        # Force-include residues via --selected_resn (bypass H2O filter, etc.)
+        # Force-include residues via --selected_resn
         if getattr(args, "selected_resn", ""):
             forced_res = find_substrate_by_idspec(complex_struct, args.selected_resn)
             add_n = 0
@@ -1234,7 +1543,7 @@ def pdb2pocket():
 
         augment_disulfides(complex_struct, selected_ids)
 
-        # If exclude_backbone is False, provide backbone-contact context (TER-aware)
+        # Backbone-contact context (if enabled)
         keep_ncap_ids: Set[Tuple] = set()
         keep_ccap_ids: Set[Tuple] = set()
         if not args.exclude_backbone and backbone_contact_ids:
@@ -1244,10 +1553,10 @@ def pdb2pocket():
             keep_ncap_ids.update(kn)
             keep_ccap_ids.update(kc)
 
-        # Ensure PRO's N-side neighbor is included (if any; TER-aware)
+        # Ensure PRO's N-side neighbor is included (TER-aware)
         augment_proline_prev_neighbor(complex_struct, selected_ids)
 
-        # count raw atoms
+        # Atom counts
         raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
         logging.info("[pdb2pocket] Raw atoms: %d", raw)
 
@@ -1265,27 +1574,23 @@ def pdb2pocket():
         )
         logging.info("[pdb2pocket] Atoms after truncation: %d", kept_atoms)
 
-        # -------------------------------------------------------------
-        # Save structure (and optionally append link-H block)
-        # -------------------------------------------------------------
+        # Save structure (and optionally append link‑H block)
         io = PDB.PDBIO()
         io.set_structure(complex_struct)
 
-        # Save to an in-memory buffer first so we can inject TER + link-H + END cleanly.
         buf = _io.StringIO()
         io.save(buf, AS_Select(selected_ids, skip_map))
         main_pdb_text = buf.getvalue()
 
         output_path = args.output_pdb[0]
+        outputs: List[str] = []
+
         if args.add_linkH:
-            # Compute link-H coordinates from cut bonds
             link_coords = compute_linkH_atoms(complex_struct, selected_ids, skip_map)
             logging.info("[pdb2pocket] Link-H to add: %d", len(link_coords))
 
-            # Strip any trailing END lines and extra whitespace
             lines = [ln for ln in main_pdb_text.splitlines() if ln.strip() != "END"]
             if lines and lines[-1].strip() == "TER":
-                # avoid double TER if Biopython happened to add one (rare)
                 pass
             main_no_end = "\n".join(lines)
             if not main_no_end.endswith("\n"):
@@ -1301,15 +1606,93 @@ def pdb2pocket():
             with open(output_path, "w") as fh:
                 fh.write("".join(final_parts))
             logging.info("[pdb2pocket] Binding-Pocket (Active Site) + link-H saved to %s", output_path)
+            outputs.append(output_path)
         else:
-            # No link-H: write exactly what Biopython produced
             with open(output_path, "w") as fh:
                 fh.write(main_pdb_text)
             logging.info("[pdb2pocket] Binding-Pocket (Active Site) saved to %s", output_path)
-        return
+            outputs.append(output_path)
+
+        # Charge summary (single model)
+        charge_summary = compute_charge_summary(
+            complex_struct, selected_ids, substrate_ids, getattr(args, "ligand_charge", None)
+        )
+        log_charge_summary("[pdb2pocket]", charge_summary)
+        
+        if api:
+            return {
+                "outputs": outputs,
+                "counts": [{"raw_atoms": raw, "kept_atoms": kept_atoms}],
+                "charge_summary": charge_summary,
+            }
+        else:
+            return
 
     # Multi-structure path
-    pdb2pocket_multi(args)
+    return pdb2pocket_multi(args, api=api)
+
+
+def pdb2pocket_api(complex_pdb: List[str],
+                   center: str,
+                   output: Optional[List[str]] = None,
+                   radius: float = 2.6,
+                   radius_het2het: float = 0.0,
+                   include_H2O: bool = True,
+                   exclude_backbone: bool = True,
+                   add_linkH: bool = True,
+                   selected_resn: str = "",
+                   ligand_charge: Optional[float] = None,
+                   verbose: bool = False) -> Dict[str, Any]:
+    """
+    Convenience API for programmatic use.
+
+    Args
+    ----
+    complex_pdb : list[str]
+        Input PDB path(s). len==1 → single, len>1 → multi.
+    center : str
+        Substrate spec: a PDB path, or an ID list 'A:123,456' (insertion codes OK).
+    output : list[str] | None
+        Output path(s): one path for multi‑MODEL PDB, or N paths for per‑file outputs.
+        If None, defaults to ['pocket.pdb'].
+    radius : float
+        Atom–atom cutoff (Å) for inclusion around substrate atoms.
+    radius_het2het : float
+        Independent hetero–hetero cutoff (Å) for non‑C/H pairs.
+    include_H2O : bool
+        Include waters in the selection.
+    exclude_backbone : bool
+        Remove backbone atoms on non‑substrate amino acids (with safeguards).
+    add_linkH : bool
+        Add link‑H atoms for cut bonds (carbon‑only) and append as HL/LKH HETATM records.
+    selected_resn : str
+        Additional residues to force‑include (comma/space separated).
+    ligand_charge : float | None
+        Total charge to distribute across unknown residues (preferring unknown substrate).
+    verbose : bool
+        Enable INFO logging.
+
+    Returns
+    -------
+    dict
+        Same structure as `pdb2pocket(...)`.
+    """
+    if not output:
+        output = ['pocket.pdb']
+    ns = argparse.Namespace(
+        complex_pdb=complex_pdb,
+        substrate_pdb=center,
+        output_pdb=output,
+        radius=radius,
+        radius_het2het=radius_het2het,
+        include_H2O=include_H2O,
+        exclude_backbone=exclude_backbone,
+        add_linkH=add_linkH,
+        selected_resn=selected_resn,
+        ligand_charge=ligand_charge,
+        verbose=verbose,
+    )
+    return pdb2pocket(ns, api=True)
 
 
 if __name__ == "__main__":
