@@ -21,6 +21,7 @@ It selects residues around a given substrate, applies **biochemically aware trun
 - **Water handling**: include waters by default; `--include_H2O false` to drop.
 - **Link hydrogens** (`--add_linkH`): carbon‑only link‑H placed along cut‑bond directions at **1.09 Å** (C–H), appended as a contiguous `HETATM` block after a **TER**.  
   *Multi‑structure:* link‑H **targets & ordering** are enforced to be identical across models (coordinates remain model‑specific).
+- **Charge summary logging**: computes and logs total **protein**, **ligand/unknown**, and **ion** charges for the pocket; supports `--ligand_charge` to assign a net charge to unknown residues.
 
 ## Quick start
 
@@ -43,7 +44,7 @@ This installs the `pdb2pocket` CLI entry point.
 
 ## Requirements
 
-- Python **≥ 3.9**
+- Python **≥ 3.10**
 - **Biopython ≥ 1.80**
 - **NumPy**
 
@@ -53,11 +54,12 @@ This installs the `pdb2pocket` CLI entry point.
 
 ```
 Usage:
-    # Single structure (legacy behavior)
+    # Single structure
     pdb2pocket -i complex.pdb -c substrate.pdb [-o pocket.pdb] \
                [-r 2.6] [--radius_het2het 2.6] \
                [--include_H2O true|false] [--exclude_backbone true|false] \
-               [--add_linkH true|false] [--selected_resn '123,124'] [-v]
+               [--add_linkH true|false] [--selected_resn '123,124'] \
+               [--ligand_charge Q] [-v]
 
     # -c also accepts residue‑ID lists (insertion codes allowed)
     pdb2pocket -i complex.pdb -c '123,124'
@@ -66,11 +68,11 @@ Usage:
 
     # Multiple structures → single multi‑MODEL output
     pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
-               -o pocket_multi.pdb [other options...]
+               -o pocket_multi.pdb [other options...] [--ligand_charge Q]
 
     # Multiple structures → per‑structure single‑model outputs
     pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
-               -o out1.pdb out2.pdb [out3.pdb ...] [other options...]
+               -o out1.pdb out2.pdb [out3.pdb ...] [other options...] [--ligand_charge Q]
 ```
 
 **Arguments**
@@ -91,6 +93,7 @@ Usage:
 | `--exclude_backbone` | bool | `true` | Delete main‑chain atoms (N, H\*, CA, HA\*, C, O) from every **non‑substrate** amino‑acid. **PRO/HYP** keep N, CA, HA, H\*. |
 | `--add_linkH` | bool | `true` | Add **carbon‑only** link hydrogens at 1.09 Å for cut bonds; if any are added, insert a `TER` and then a contiguous `HL`/`LKH` HETATM block. |
 | `--selected_resn` | string | *(none)* | Comma/space‑separated residue IDs to **force‑include** (chain/insertion allowed, e.g., `'123,124'`, `'A:123,B:456'`, `'123A'`, `'A:123A'`). In multi‑structure mode, these are **OR‑unified** across models. |
+| `--ligand_charge` | int | *(none)* | If provided, use this as the **total** charge for unknown substrate residues (residues not present in the amino‑acid/ion dictionaries). (Affects the **charge summary**; does not modify the structure.) |
 | `-v`, `--verbose` | flag | off | INFO‑level logging (default WARNING). |
 
 ## Substrate specification
@@ -149,6 +152,7 @@ You can provide the substrate **either** as (1) a **PDB file** or (2) a **residu
 - **Outputs**:
   - Provide **one** output path → a **single multi‑MODEL PDB** is written (one MODEL per input).
   - Provide **N** output paths where **N == number of inputs** → **N single‑model PDBs** are written, one per input (in the corresponding order).
+- **Link‑H across models:** link‑H **targets and ordering** are enforced to be **identical across models**; coordinates are model‑specific.
 
 ## Output format
 
@@ -159,6 +163,53 @@ You can provide the substrate **either** as (1) a **PDB file** or (2) a **residu
   3. A contiguous `HETATM` block is appended for **HL/LKH** atoms,
   4. A terminal `END` line is written.
 - Link‑H **serials** continue from the maximum serial in the main block. Each `HL` is put in chain `L`, one pseudo‑residue per H (resseq `1..N`).
+
+## Charge summary & `--ligand_charge`
+
+- The tool computes a concise **charge summary** for the pocket on the **first input structure** (in multi‑structure runs) and logs:
+  - Net **protein** charge (amino‑acids),
+  - Net **ligand/unknown** charge (non‑amino, non‑ion residues) determined by `--ligand_charge Q`,
+  - Per‑ion charges and **net ion** charge,
+  - **Total** pocket charge.
+
+## Python API
+
+Programmatic access is available via a convenience wrapper that builds the argument namespace for you.
+
+```python
+from pdb2pocket import pdb2pocket_api
+
+result = pdb2pocket_api(
+    complex_pdb=['complex.pdb'],          # one or more PDBs
+    center='A:123, A:124',                # or a substrate PDB path
+    output=['pocket.pdb'],                # one path -> multi-MODEL if multiple inputs
+    radius=2.6,
+    radius_het2het=0.0,
+    include_H2O=True,
+    exclude_backbone=True,
+    add_linkH=True,
+    selected_resn='',
+    ligand_charge=None,
+    verbose=False,
+)
+print(result.keys())  # -> dict with 'outputs', 'counts', 'charge_summary'
+```
+
+The lower‑level entry point `pdb2pocket(args: argparse.Namespace | None = None, api=False)` is also available. When `api=True`, both functions return:
+
+```python
+{
+  "outputs": [".../pocket.pdb", ...],
+  "counts": [{"raw_atoms": int, "kept_atoms": int}, ...],  # per model
+  "charge_summary": {
+      "total_charge": float,
+      "protein_charge": float,
+      "ligand_total_charge": float,
+      "ion_total_charge": float,
+      "ion_charges": [(str_tag, float), ...]
+  }
+}
+```
 
 ## Examples
 
@@ -205,6 +256,11 @@ pdb2pocket -i complex1.pdb complex2.pdb -c 'A:123' -o pocket_multi.pdb \
 ```bash
 pdb2pocket -i complex1.pdb complex2.pdb complex3.pdb -c substrate.pdb \
            -o pocket1.pdb pocket2.pdb pocket3.pdb --add_linkH true
+```
+
+**Assign a total charge to unknown residues (affects only the charge summary):**
+```bash
+pdb2pocket -i complex.pdb -c 'A:450' --ligand_charge -1
 ```
 
 ## Tips, gotchas & troubleshooting

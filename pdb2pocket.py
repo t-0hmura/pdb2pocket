@@ -12,7 +12,7 @@ structures and **multi‑structure (ensemble)** processing.
 
 Typical use cases: **QM/MM**, **ML/MM**, cluster QM models.
 
-Key behavior (concise)
+Key behavior
 ----------------------
 Residue inclusion
 * Include any residue with **any atom** within `--radius` Å of **any substrate atom**.
@@ -284,8 +284,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--ligand_charge", type=float, default=None,
         help=("If provided, use this as the **total** charge for residues not present in "
-              "AMINO_ACIDS/METAL_ION within the pocket. "
-              "Distributed equally across those residues, prioritizing unknown substrate residues.")
+              "AMINO_ACIDS/METAL_ION within the pocket. ")
     )
     p.add_argument(
         "-v", "--verbose", action="store_true",
@@ -979,8 +978,6 @@ def compute_charge_summary(structure,
         Residues designated as substrate.
     ligand_charge : float | None
         Total charge to assign across **unknown residues** (not in AMINO_ACIDS/METAL_ION).
-        Preference is given to unknown substrate residues; if none exist, the charge is
-        equally distributed over all unknown residues.
 
     Returns
     -------
@@ -1658,7 +1655,7 @@ def pdb2pocket_api(complex_pdb: List[str],
     selected_resn : str
         Additional residues to force‑include (comma/space separated).
     ligand_charge : float | None
-        Total charge to distribute across unknown residues (preferring unknown substrate).
+        Total charge of unknown residues (preferring unknown substrate).
     verbose : bool
         Enable INFO logging.
 
