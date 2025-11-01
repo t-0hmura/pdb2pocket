@@ -48,9 +48,9 @@ Link hydrogens (`--add_linkH`)
 
 Charge summary
 * **AMINO_ACIDS** (dict) supplies the charge for amino‑acid residues (including common variants).
-* **METAL_ION** supplies charges for common cationic ions (if `resname` matches, e.g., ZN, MG, FE2).
+* **ION** supplies charges for common ions (if `resname` matches, e.g., ZN, MG, FE2).
 * **Waters** (HOH/WAT/TIP3/SOL) are **0**.
-* **Unknown residues** (not in AMINO_ACIDS/METAL_ION/WATER) are **0** unless `--ligand_charge` is given.
+* **Unknown residues** (not in AMINO_ACIDS/ION/WATER) are **0** unless `--ligand_charge` is given.
 * **Multi‑structure note:** the **charge summary is computed on the first input PDB**.
 
 Multi‑structure mode
@@ -171,7 +171,7 @@ AMINO_ACIDS: Dict[str, int] = {
     "MLY": +1, "LLP": +1, "DLY": +1,
     "KCX": -1,   # Lysine Nz-Carboxylic Acid
 
-    # --- D isomers (19 residues; Gly is achiral) ---
+    # --- D isomers (19 residues) ---
     "DAL":  0, "DAR": +1, "DSG": 0, "DAS": -1, "DCY": 0,
     "DGN":  0, "DGL": -1, "DHI": 0, "DIL":  0, "DLE": 0,
     "DLY": +1, "MED":  0, "DPN": 0, "DPR":  0, "DSN": 0,
@@ -184,20 +184,51 @@ AMINO_ACIDS: Dict[str, int] = {
     "MSE":  0,   # selenomethionine
     "OMT":  0,   # methionine sulfone
 
-    # --- Misc modified residues frequently encountered ---
+    # --- Other modified residues possibly encountered ---
     "ASA": 0, "CIR": 0, "FOR": 0, "MVA": 0, "IIL": 0, "AIB": 0, "HTN": 0,
-    "SAR": 0, "NMC": 0, "PFF": 0, "NFA": 0, "ACE": 0, "NME": 0,
+    "SAR": 0, "NMC": 0, "PFF": 0, "NFA": 0, "ALY": 0, "AZF": 0, "CNX": 0, "CYF": 0,
 
     # --- Hydroxyproline ---
     "HYP": 0,
+
+    # --- All C-terminus ---
+    "CALA": -1, "CARG":  0, "CASN": -1, "CASP": -2, "CCYS": -1,
+    "CCYX": -1, "CGLN": -1, "CGLU": -2, "CGLY": -1, "CHID": -1,
+    "CHIE": -1, "CHIP":  0, "CHYP": -1, "CILE": -1, "CLEU": -1,
+    "CLYS":  0, "CMET": -1, "CPHE": -1, "CPRO": -1, "CSER": -1,
+    "CTHR": -1, "CTRP": -1, "CTYR": -1, "CVAL": -1, "NHE": 0,
+    "NME": 0,
+
+    # --- All N-terminus ---
+    "NALA": +1, "NARG": +2, "NASN": +1, "NASP":  0, "NCYS": +1,
+    "NCYX": +1, "NGLN": +1, "NGLU":  0, "NGLY": +1, "NHID": +1,
+    "NHIE": +1, "NHIP": +2, "NILE": +1, "NLEU": +1, "NLYS": +2,
+    "NMET": +1, "NPHE": +1, "NPRO": +1, "NSER": +1, "NTHR": +1,
+    "NTRP": +1, "NTYR": +1, "NVAL": +1, "ACE": 0,
 }
 
-# Common cationic ions (by residue name) and their formal charges
-METAL_ION: Dict[str, int] = {
-    "LI": +1, "NA": +1, "K":  +1, "RB": +1, "CS": +1, "TL": +1, "AG": +1, "CU1": +1,
+# Common ions (by residue name) and their formal charges
+ION: Dict[str, int] = {
+    # +1
+    "LI": +1, "NA": +1, "K": +1, "RB": +1, "CS": +1, "TL": +1, "AG": +1, "CU1": +1,
+    "Ag": +1, "K+": +1, "Na+": +1, "NH4": +1, "H3O+": +1, "HE+": +1, "HZ+": +1, "Tl": +1,
+
+    # +2
     "MG": +2, "CA": +2, "SR": +2, "BA": +2, "MN": +2, "FE2": +2, "CO": +2, "NI": +2,
-    "CU": +2, "ZN": +2, "CD": +2, "HG": +2, "PB": +2,
+    "CU": +2, "ZN": +2, "CD": +2, "HG": +2, "PB": +2, "Be": +2, "PD": +2, "PT": +2,
+    "Sn": +2, "Ra": +2, "YB2": +2, "V2+": +2,
+
+    # +3
     "FE": +3, "AU3": +3, "AL": +3, "GA": +3, "IN": +3,
+    "CE": +3, "Ce": +3, "CR": +3, "Cr": +3, "Dy": +3, "EU": +3, "EU3": +3, "Er": +3,
+    "GD3": +3, "LA": +3, "LU": +3, "Nd": +3, "PR": +3, "SM": +3, "Sm": +3, "TB": +3,
+    "Tm": +3, "Y": +3, "Pu": +3,
+
+    # +4
+    "U4+": +4, "Th": +4, "Hf": +4, "Zr": +4,
+
+    # -1
+    "F": -1, "CL": -1, "BR": -1, "I": -1, "Cl-": -1, "IOD": -1,
 }
 
 DISULFIDE_CUTOFF = 2.5   # Å Sγ–Sγ (SG–SG)
@@ -284,7 +315,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--ligand_charge", type=float, default=None,
         help=("If provided, use this as the **total** charge for residues not present in "
-              "AMINO_ACIDS/METAL_ION within the pocket. ")
+              "AMINO_ACIDS/ION within the pocket. ")
     )
     p.add_argument(
         "-v", "--verbose", action="store_true",
@@ -977,7 +1008,7 @@ def compute_charge_summary(structure,
     substrate_ids : set[tuple]
         Residues designated as substrate.
     ligand_charge : float | None
-        Total charge to assign across **unknown residues** (not in AMINO_ACIDS/METAL_ION).
+        Total charge to assign across **unknown residues** (not in AMINO_ACIDS/ION).
 
     Returns
     -------
@@ -1010,8 +1041,8 @@ def compute_charge_summary(structure,
         elif rn in AMINO_ACIDS:
             q = float(AMINO_ACIDS[rn])
             aa_charge += q
-        elif rn in METAL_ION:
-            q = float(METAL_ION[rn])
+        elif rn in ION:
+            q = float(ION[rn])
             ion_entries.append((_fmt_fid(structure, fid), q))
         else:
             q = 0.0
