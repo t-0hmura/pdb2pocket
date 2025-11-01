@@ -186,7 +186,7 @@ AMINO_ACIDS: Dict[str, int] = {
 
     # --- Misc modified residues frequently encountered ---
     "ASA": 0, "CIR": 0, "FOR": 0, "MVA": 0, "IIL": 0, "AIB": 0, "HTN": 0,
-    "SAR": 0, "NMC": 0, "PFF": 0, "NFA": 0,
+    "SAR": 0, "NMC": 0, "PFF": 0, "NFA": 0, "ACE": 0, "NME": 0,
 
     # --- Hydroxyproline ---
     "HYP": 0,
