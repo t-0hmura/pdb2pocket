@@ -61,6 +61,8 @@ Multi‑structure mode
 * Output options:
   - Provide **one** output path → write a **multi‑MODEL** PDB (one MODEL per input).
   - Provide **N** output paths where **N == number of inputs** → write **N** single‑model PDBs.
+  - **If `-o/--output` is omitted and there are multiple inputs**, default to **per‑file outputs**
+    named **`pocket_{original_filename}.pdb`** (e.g., `complex1.pdb` → `pocket_complex1.pdb`).
 * **Diagnostics:** atom counts (**raw** vs **after truncation**) are logged **per model**.
 
 CLI (synopsis)
@@ -80,6 +82,7 @@ Multiple structures → single multi‑MODEL:
 Multiple structures → per‑structure outputs:
     pdb2pocket -i complex1.pdb complex2.pdb [...] -c substrate_spec
                -o pocket1.pdb pocket2.pdb [...] [other options...]
+    # If `-o/--output` is omitted, pocket_complex1.pdb, pocket_complex2.pdb, ... will be generated.
 
 Substrate specification
 -----------------------
@@ -95,6 +98,8 @@ Notes on defaults / behavior
 * `--exclude_backbone` default: **true**.
 * `--add_linkH` default: **true**.
 * `--ligand_charge` default: **None** (unknown residues counted as 0 unless set).
+* **Output default:** if `-o` is omitted → single input: `pocket.pdb`; multiple inputs:
+  per‑file `pocket_{original_filename}.pdb`.
 
 Dependencies
 ------------
@@ -280,10 +285,10 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "-o", "--output", dest="output_pdb", required=False, nargs="+",
-        metavar="pocket.pdb", default=['pocket.pdb'],
+        metavar="pocket.pdb", default=None,
         help=("Output PDB path(s). Provide one path to write a single multi‑MODEL PDB, "
               "or provide N paths where N == number of inputs to write N single‑model PDBs (one per input, in order). "
-              "Default: pocket.pdb")
+              "If omitted: single input → pocket.pdb; multiple inputs → pocket_{original_filename}.pdb.")
     )
     p.add_argument(
         "-r", "--radius", type=float, default=2.6,
@@ -1530,6 +1535,17 @@ def pdb2pocket(args: argparse.Namespace | None = None, api=False) -> Dict[str, A
         args.radius = 0.001
     if args.radius_het2het == 0.0:
         args.radius_het2het = 0.001
+
+    # default output names
+    if args.output_pdb is None:
+        if len(args.complex_pdb) > 1:
+            # multiple inputs → per-file outputs: pocket_{original_filename}.pdb
+            args.output_pdb = [
+                f"pocket_{os.path.splitext(os.path.basename(p))[0]}.pdb"
+                for p in args.complex_pdb
+            ]
+        else:
+            args.output_pdb = ['pocket.pdb']
 
     # Single-structure path
     if len(args.complex_pdb) == 1:
