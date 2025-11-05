@@ -15,9 +15,14 @@ Typical use cases: **QM/MM**, **ML/MM**, cluster QM models.
 Key behavior
 ----------------------
 Residue inclusion
-* Include any residue with **any atom** within `--radius` Å of **any substrate atom**.
+* Include any residue with a qualifying atom within `--radius` Å of **any substrate atom**.
+  - When `--exclude_backbone false`: **any atom** qualifies (original behavior).
+  - When `--exclude_backbone true` (default): for **amino‑acid residues**, the qualifying
+    atom must be **non‑backbone** (i.e., not in {N, H*, CA, HA*, C, O, OXT}). Non‑amino‑acid
+    residues (e.g., ligands/ions/waters) still qualify by **any atom**.
 * Independent **hetero–hetero** proximity (`--radius_het2het`): add residues if a
   **substrate hetero atom (non‑C/H)** is within the cutoff of a **protein hetero atom**.
+  When `--exclude_backbone true`, for amino acids the protein atom must be **non‑backbone**.
 * Waters are included by default (`--include_H2O true`).
 * `--selected_resn` **force‑includes** residues (chain / insertion codes supported).
 * (When `--exclude_backbone false`) If a selected residue’s **backbone atom**
@@ -36,6 +41,8 @@ Truncation
   (N‑cap: N/H*; C‑cap: C/O/OXT).
 * With `--exclude_backbone true` (default), delete main‑chain atoms on all **non‑substrate amino acids**,
   except the **PRO/HYP** retention and **PRO‑adjacency** preservation above.
+* **New safeguard:** For **non‑amino‑acid residues** (e.g., ligands), atoms named like protein
+  backbone ({"N","CA","HA","H","H1","H2","H3"}) are **never deleted** by capping logic.
 
 Link hydrogens (`--add_linkH`)
 * Adds **carbon‑only** link H at **1.09 Å** along the cut‑bond vector.
@@ -501,17 +508,33 @@ def are_peptide_adjacent(prev_res: PDB.Residue.Residue,
 #   Residue selection around the substrate
 # ---------------------------------------------------------------------
 
-def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue],
-                    r_as: float, r_het: float, include_h2o: bool) -> Tuple[Set[Tuple], Set[Tuple]]:
+def select_residues(complex_struct,
+                    substrate_res_list: List[PDB.Residue.Residue],
+                    r_as: float,
+                    r_het: float,
+                    include_h2o: bool,
+                    exclude_backbone: bool) -> Tuple[Set[Tuple], Set[Tuple]]:
     """
     Select pocket residues around the substrate.
+
+    Selection rule
+    --------------
+    * Always include the substrate residues themselves.
+    * Standard cutoff (`r_as`):
+        - If `exclude_backbone` is **False**: include a residue if **any** atom is within `r_as`.
+        - If `exclude_backbone` is **True**: for **amino acids**, require a **non‑backbone** atom
+          to be within `r_as`; non‑amino‑acid residues are included if **any** atom is within `r_as`.
+    * Hetero‑hetero cutoff (`r_het`):
+        - Neighbor atom must be hetero (element not in {C,H}).
+        - When `exclude_backbone` is **True** and the neighbor is an amino acid, that atom must
+          also be **non‑backbone**.
 
     Returns
     -------
     (selected_ids, backbone_contact_ids)
       selected_ids : set of residue full-ids to output
       backbone_contact_ids : subset with any **backbone atom** within r_as or r_het of a substrate atom.
-                             (Waters ignored)
+                             (Waters ignored; only relevant when exclude_backbone == False)
     """
     substrate_atoms = [a for lig in substrate_res_list for a in lig]
     substrate_het = [a for a in substrate_atoms if a.element not in ("C", "H")]
@@ -519,6 +542,10 @@ def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue
 
     selected_ids: Set[Tuple] = {res.get_full_id() for res in substrate_res_list}
     backbone_contact_ids: Set[Tuple] = set()
+
+    def is_amino_backbone_atom(atom: PDB.Atom.Atom) -> bool:
+        res = atom.get_parent()
+        return (res.get_resname() in AMINO_ACIDS) and (atom.get_name() in BACKBONE_ATOMS)
 
     def maybe_add(atom, via_backbone: bool):
         res = atom.get_parent()
@@ -529,16 +556,20 @@ def select_residues(complex_struct, substrate_res_list: List[PDB.Residue.Residue
         if via_backbone and res.get_resname() in AMINO_ACIDS:
             backbone_contact_ids.add(fid)
 
-    # standard radius: any atom within r_as
+    # standard radius: any atom within r_as (with backbone filter when exclude_backbone==True)
     for atom in substrate_atoms:
         for neigh in ns.search(atom.get_coord(), r_as):
+            if exclude_backbone and is_amino_backbone_atom(neigh):
+                continue  # require non-backbone atom for amino-acid residues
             via_backbone_neigh = (neigh.get_name() in BACKBONE_ATOMS)
             maybe_add(neigh, via_backbone_neigh)
 
-    # hetero-hetero radius: both sides non-C/H
+    # hetero-hetero radius: both sides non-C/H (and non-backbone filter for amino acids when exclude_backbone==True)
     for atom in substrate_het:
         for neigh in ns.search(atom.get_coord(), r_het):
             if neigh.element in ("C", "H"):
+                continue
+            if exclude_backbone and is_amino_backbone_atom(neigh):
                 continue
             via_backbone_neigh = (neigh.get_name() in BACKBONE_ATOMS)
             maybe_add(neigh, via_backbone_neigh)
@@ -773,15 +804,15 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], substrate_ids: Set[T
             n_res = chain_obj.child_dict[n_id[3]]
             c_res = chain_obj.child_dict[c_id[3]]
 
-            # N-terminal cap deletion (skip if PRO/HYP or explicitly kept)
-            if (n_res.get_resname() not in {"PRO", "HYP"}) and (n_id not in keep_ncap_ids):
+            # N-terminal cap deletion (only for amino acids; skip if PRO/HYP or explicitly kept)
+            if (n_res.get_resname() in AMINO_ACIDS) and (n_res.get_resname() not in {"PRO", "HYP"}) and (n_id not in keep_ncap_ids):
                 add(n_id, {"N", "H", "H1", "H2", "H3", "HN"})
-            # C-terminal cap deletion (skip if explicitly kept)
-            if c_id not in keep_ccap_ids:
+            # C-terminal cap deletion (only for amino acids; skip if explicitly kept)
+            if (c_res.get_resname() in AMINO_ACIDS) and (c_id not in keep_ccap_ids):
                 add(c_id, {"C", "O", "OXT"})
 
-            # Isolated stretch – remove CA/HA* (except PRO/HYP)
-            if single and n_res.get_resname() not in {"PRO", "HYP"}:
+            # Isolated stretch – remove CA/HA* (only for amino acids; except PRO/HYP)
+            if single and (n_res.get_resname() in AMINO_ACIDS) and (n_res.get_resname() not in {"PRO", "HYP"}):
                 add(n_id, {"CA", "HA", "HA2", "HA3"})
 
     # ---------------------------------------------------------------------
@@ -1312,7 +1343,7 @@ def pdb2pocket_multi(args: argparse.Namespace, api=False) -> Dict[str, Any]:
     union_bb_contact_keys: Set[ResidueKey] = set()
 
     for st, subs in zip(structs, subs_per_struct):
-        selected_ids, bb_contact_ids = select_residues(st, subs, args.radius, args.radius_het2het, args.include_H2O)
+        selected_ids, bb_contact_ids = select_residues(st, subs, args.radius, args.radius_het2het, args.include_H2O, args.exclude_backbone)
         union_sel_keys |= _fids_to_keys(st, selected_ids)
         union_bb_contact_keys |= _fids_to_keys(st, bb_contact_ids)
 
@@ -1560,7 +1591,8 @@ def pdb2pocket(args: argparse.Namespace | None = None, api=False) -> Dict[str, A
         selected_ids, backbone_contact_ids = select_residues(
             complex_struct, substrate_residues,
             args.radius, args.radius_het2het,
-            args.include_H2O
+            args.include_H2O,
+            args.exclude_backbone
         )
 
         # Force-include residues via --selected_resn
