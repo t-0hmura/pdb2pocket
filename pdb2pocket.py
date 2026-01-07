@@ -378,6 +378,26 @@ DISULFIDE_CUTOFF = 2.5   # Å Sγ–Sγ (SG–SG)
 EXACT_EPS = 1e-3         # Å tolerance for exact match
 WATER_RES = {"HOH","WAT","H2O","DOD","TIP","TIP3","SOL"}
 
+# -----------------------------
+# Element symbols (IUPAC, 1–118)
+# -----------------------------
+ELEMENTS: Set[str] = {
+    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar",
+    "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga", "Ge", "As", "Se", "Br", "Kr",
+    "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe",
+    "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu",
+    "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra",
+    "Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf", "Db",
+    "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Fl", "Lv", "Ts", "Og",
+}
+
+# Common residue classes
+PROTEIN_RES = set(AMINO_ACIDS.keys())
+NUCLEIC_RES = {
+    "DA", "DT", "DG", "DC", "DI",
+    "A", "U", "G", "C", "I",
+}
+
 # Type for cross-structure residue identity (chain, hetflag, resseq, icode, resname)
 ResidueKey = Tuple[str, str, int, str, str]
 
@@ -474,6 +494,114 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+# -----------------------------
+# Element inference (fill missing symbols)
+# -----------------------------
+_re_letters = re.compile(r"[A-Za-z]+")
+
+
+def _normalize_symbol(value: str) -> Optional[str]:
+    """Normalize a string to a valid element symbol (1-2 letters)."""
+    if not value:
+        return None
+    match = _re_letters.findall(value)
+    if not match:
+        return None
+    letters = "".join(match)
+    if len(letters) >= 2:
+        cand2 = letters[:2][0].upper() + letters[:2][1].lower()
+        if cand2 in ELEMENTS:
+            return cand2
+    cand1 = letters[0].upper()
+    if cand1 in ELEMENTS:
+        return cand1
+    if letters[0].upper() == "D":
+        return "H"
+    return None
+
+
+def _symbol_from_resname(resname: str) -> Optional[str]:
+    """Extract an element symbol from an ion residue name (e.g., CA, FE2, Cl-)."""
+    return _normalize_symbol(resname.strip())
+
+
+def _guess_element(atom_name: str, resname: str, is_het: bool) -> Optional[str]:
+    """Infer the element from atom name + residue name (based on sample2.py)."""
+    name_u = atom_name.strip().upper()
+    res_u = resname.strip().upper()
+
+    # 1) Ion residues
+    if res_u in {k.upper() for k in ION.keys()}:
+        if name_u.startswith(("H", "D")):
+            return "H"
+        if name_u.startswith("N"):
+            return "N"
+        if name_u.startswith("O"):
+            return "O"
+        sym = _symbol_from_resname(res_u)
+        if sym:
+            return sym
+
+    # 2) Polymers / water
+    is_protein = res_u in PROTEIN_RES
+    is_nucl = res_u in NUCLEIC_RES
+    is_water = res_u in WATER_RES
+    if is_protein or is_nucl or is_water:
+        if is_water:
+            if name_u.startswith(("H", "D")):
+                return "H"
+            return "O"
+        if name_u.startswith(("H", "D")):
+            return "H"
+        if name_u.startswith("SE"):
+            return "Se"
+        if name_u.startswith("P"):
+            return "P"
+        if name_u.startswith("N"):
+            return "N"
+        if name_u.startswith("O"):
+            return "O"
+        if name_u.startswith("S"):
+            return "S"
+        if name_u.startswith("C"):
+            return "C"
+        sym = _normalize_symbol(name_u)
+        if sym:
+            return sym
+
+    # 3) Non-polymers
+    if name_u.startswith("C") and not name_u.startswith("CL"):
+        return "C"
+    if name_u.startswith("P"):
+        return "P"
+
+    sym = _normalize_symbol(name_u)
+    if sym:
+        return sym
+
+    return None
+
+
+def _fill_missing_elements(structure: PDB.Structure.Structure) -> Tuple[int, int]:
+    """Fill missing atom.element values in-place. Returns (assigned, unresolved)."""
+    assigned = 0
+    unresolved = 0
+    for atom in structure.get_atoms():
+        elem = (getattr(atom, "element", "") or "").strip()
+        if elem:
+            continue
+        residue = atom.get_parent()
+        hetflag = residue.id[0].strip()
+        is_het = hetflag != ""
+        sym = _guess_element(atom.get_name(), residue.get_resname(), is_het)
+        if sym is None:
+            unresolved += 1
+            continue
+        atom.element = sym
+        assigned += 1
+    return assigned, unresolved
+
+
 def load_structure(path: str, name: str) -> PDB.Structure.Structure:
     """
     Load a PDB file into a Biopython Structure object.
@@ -482,10 +610,17 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
     structure = parser.get_structure(name, path)
     missing_elem = [a for a in structure.get_atoms() if not (getattr(a, "element", "") or "").strip()]
     if missing_elem:
-        raise ValueError(
-            f"Element symbols are missing in '{path}'. "
-            "Please populate element columns (PDB 77–78) before running pdb2pocket."
+        assigned, unresolved = _fill_missing_elements(structure)
+        logging.warning(
+            "[pdb2pocket] Missing element symbols detected in '%s': filled %d atom(s).",
+            path,
+            assigned,
         )
+        if unresolved:
+            logging.warning(
+                "[pdb2pocket] %d atom(s) still lack element symbols after inference.",
+                unresolved,
+            )
     return structure
 
 
