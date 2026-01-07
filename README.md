@@ -273,7 +273,7 @@ pdb2pocket -i complex1.pdb complex2.pdb complex3.pdb -c substrate.pdb \
 pdb2pocket -i complex.pdb -c 'A:450' --ligand_charge -1
 ```
 
-## Tips, gotchas & troubleshooting
+## Tips & troubleshooting
 
 - **“Exact match not found …”**  
   When using `-c substrate.pdb`, the coordinates must match the complex **exactly (±1e‑3 Å)**. Make sure the substrate is cut **from the same complex** you pass as `-i`. Otherwise, prefer the **residue‑ID mode**.
