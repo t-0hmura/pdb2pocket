@@ -59,20 +59,24 @@ Usage:
                [-r 2.6] [--radius_het2het 2.6] \
                [--include_H2O true|false] [--exclude_backbone true|false] \
                [--add_linkH true|false] [--selected_resn '123,124'] \
-               [--ligand_charge Q] [-v]
+               [--ligand_charge Q_OR_MAP] [-v]
 
     # -c also accepts residue‑ID lists (insertion codes allowed)
     pdb2pocket -i complex.pdb -c '123,124'
     pdb2pocket -i complex.pdb -c 'A:123,B:456'
     # e.g., '123A' or 'A:123A' for insertion codes
+    # Residue-name list (selects all matches, with a warning)
+    pdb2pocket -i complex.pdb -c 'GPP,SAM'
 
     # Multiple structures → single multi‑MODEL output
     pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
-               -o pocket_multi.pdb [other options...] [--ligand_charge Q]
+               -o pocket_multi.pdb [other options...] [--ligand_charge Q_OR_MAP]
 
     # Multiple structures → per‑structure single‑model outputs
     pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
-               -o out1.pdb out2.pdb [out3.pdb ...] [other options...] [--ligand_charge Q]
+               -o out1.pdb out2.pdb [out3.pdb ...] [other options...] [--ligand_charge Q_OR_MAP]
+
+**Note:** Hyphenated flag aliases such as `--radius-het2het`, `--include-H2O`, and `--add-linkH` are accepted.
 ```
 
 **Arguments**
@@ -93,12 +97,12 @@ Usage:
 | `--exclude_backbone` | bool | `true` | Delete main‑chain atoms (N, H\*, CA, HA\*, C, O) from every **non‑substrate** amino‑acid. **PRO/HYP** keep N, CA, HA, H\*. |
 | `--add_linkH` | bool | `true` | Add **carbon‑only** link hydrogens at 1.09 Å for cut bonds; if any are added, insert a `TER` and then a contiguous `HL`/`LKH` HETATM block. |
 | `--selected_resn` | string | *(none)* | Comma/space‑separated residue IDs to **force‑include** (chain/insertion allowed, e.g., `'123,124'`, `'A:123,B:456'`, `'123A'`, `'A:123A'`). In multi‑structure mode, these are **OR‑unified** across models. |
-| `--ligand_charge` | int | *(none)* | If provided, use this as the **total** charge for unknown substrate residues (residues not present in the amino‑acid/ion dictionaries). (Affects the **charge summary**; does not modify the structure.) |
+| `--ligand_charge` | number or map | *(none)* | Either a **total** charge for unknown residues (preferring unknown substrate), or a per‑resname mapping like `GPP:-3,SAM:1`. (Affects the **charge summary**; does not modify the structure.) |
 | `-v`, `--verbose` | flag | off | INFO‑level logging (default WARNING). |
 
 ## Substrate specification
 
-You can provide the substrate **either** as (1) a **PDB file** or (2) a **residue‑ID list**.
+You can provide the substrate **either** as (1) a **PDB file**, (2) a **residue‑ID list**, or (3) a **residue‑name list**.
 
 1) **PDB path mode** (`-c substrate.pdb`)
 
@@ -114,6 +118,12 @@ You can provide the substrate **either** as (1) a **PDB file** or (2) a **residu
 - If the **chain** is omitted, the residue number is matched **across all chains**.
 - If the **insertion code** is omitted, any insertion code for that number is accepted.
 - When a pattern matches **multiple residues** (e.g., same resseq in multiple chains), **all** are treated as substrate centers.
+
+3) **Residue‑name list mode** (`-c 'GPP,SAM'`)
+
+- Accepts comma and/or space separation.
+- All residues whose `resname` matches any listed token are treated as substrate centers.
+- If a name matches multiple residues, a warning is logged and **all** matches are used.
 
 ## Selection & truncation rules (algorithm)
 
