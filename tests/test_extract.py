@@ -95,7 +95,7 @@ def test_zero_radius_cuts_isolated_amino_acid_center_like_other_residues(
 @pytest.mark.parametrize("add_linkh", [True, False])
 @pytest.mark.parametrize(
     ("kept_element", "other_element", "expect_warning"),
-    [("C", "N", True), ("C", "C", True), ("N", "ZN", False)],
+    [("C", "N", False), ("C", "C", False), ("N", "C", True), ("N", "ZN", False)],
 )
 def test_model_boundary_warns_for_covalent_cut_without_cap_position(
     tmp_path, capsys, kept_element, other_element, expect_warning, add_linkh
@@ -354,11 +354,11 @@ class TestIonDictCaseFolding:
         raise AssertionError("ION dict literal not found in residue_data.py via AST")
 
 
-def test_ambiguous_modified_residue_charges_require_explicit_input():
+def test_modified_residues_of_the_mlmm_table_are_amino_acids():
     from pdb2pocket.residue_data import AMINO_ACIDS
 
     for residue in ("PYL", "LLP", "SEC", "CSO", "CSX"):
-        assert residue not in AMINO_ACIDS
+        assert AMINO_ACIDS[residue] == 0
 
 
 def test_modified_residue_overrides_existing_charge_for_one_extract_call(tmp_path):
