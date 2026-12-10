@@ -38,6 +38,7 @@ from pdb2pocket.structure_formats import (
 # Compatibility re-exports from the leaf charge/data modules.
 from pdb2pocket.residue_data import (
     AMINO_ACIDS,
+    CAP_RESNAMES,
     C_TERMINAL_RESNAMES,
     ION,
     N_TERMINAL_RESNAMES,
@@ -1036,7 +1037,6 @@ RULE_NSIDE_KEEP: Set[str] = {"CA", "HA", "HA2", "HA3", "C", "O"}
 RULE_CSIDE_KEEP: Set[str] = {"N", "H", "HN", "CA", "HA", "HA2", "HA3"}
 RULE_CTERM_KEEP: Set[str] = RULE_NSIDE_KEEP | {"OXT"}
 RULE_NTERM_KEEP: Set[str] = RULE_CSIDE_KEEP | {"H1", "H2", "H3"}
-CAP_RESNAMES: Set[str] = {"ACE", "NME", "NHE"}  # end caps: kept whole when a peptide unit reaches them
 
 
 def add_rule_peptides(structure, selected_ids: Set[Tuple], peptides: Iterable):

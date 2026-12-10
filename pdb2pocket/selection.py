@@ -21,7 +21,7 @@ import numpy as np
 from Bio import PDB
 from Bio.PDB import NeighborSearch
 
-from pdb2pocket.residue_data import AMINO_ACIDS, ION, WATER_RES
+from pdb2pocket.residue_data import AMINO_ACIDS, CAP_RESNAMES, ION, WATER_RES
 from pdb2pocket.structure_formats import standard_resname
 
 SHELL_CUTOFF = 3.5          # Å, residue heavy atom to center heavy atom
@@ -234,7 +234,9 @@ def classify_residues(
         return standard_resname(res) in amino_acids
 
     def is_main_chain(atom) -> bool:
-        return is_amino_acid(atom.get_parent()) and atom.get_name() in BACKBONE_HEAVY
+        res = atom.get_parent()
+        return is_amino_acid(res) and (atom.get_name() in BACKBONE_HEAVY
+                                       or standard_resname(res) in CAP_RESNAMES)
 
     def side_atoms(res) -> List[PDB.Atom.Atom]:
         """Heavy atoms an amino acid keeps without its main chain (all of any other residue)."""
@@ -284,7 +286,9 @@ def classify_residues(
         of N and C. None between two centers."""
         res = atom.get_parent()
         name = atom.get_name()
-        if name == "CA":
+        if standard_resname(res) in CAP_RESNAMES:
+            before = standard_resname(res) != "ACE"  # ACE joins the next residue, NME/NHE the previous
+        elif name == "CA":
             dn = _min_distance([a for a in res if a.get_name() == "N"], center_xyz)
             dc = _min_distance([a for a in res if a.get_name() == "C"], center_xyz)
             before = dn < dc
@@ -485,8 +489,8 @@ def fit_atom_range(
     ``unit_ids``. Above ``max_atoms``, units are removed by tier
     (second sphere nonpolar → second sphere polar → first sphere nonpolar →
     second sphere chargeable → first sphere polar → first sphere chargeable),
-    the farthest from the centers first; a unit whose removal leaves the count unchanged
-    (it returns with a kept residue) is kept. Below ``min_atoms``, also after removals,
+    the farthest from the centers first; a removed unit that a kept residue brings back
+    stays in the model and is not reported. Below ``min_atoms``, also after removals,
     ``fill_candidates`` are added in order until the first one that would take the model
     over ``max_atoms``.
 
@@ -500,14 +504,16 @@ def fit_atom_range(
     if n_atoms > max_atoms:
         order = sorted(units.items(), key=lambda kv: (kv[1].removal_key, unit_sort_key(kv[0])))
         for fid, unit in order:
-            n_trial = count_atoms(current - {fid})
-            if n_trial == n_atoms:
-                continue  # it comes back with a kept residue (disulfide partner, --selected-resn)
             current.discard(fid)
             removed.append((fid, unit))
-            n_atoms = n_trial
+            n_atoms = count_atoms(current)
             if n_atoms <= max_atoms:
                 break
+        # A removed unit that a kept residue brings back (a disulfide partner, a
+        # --selected-resn residue) is still in the model: keep it and do not report it.
+        back = {fid for fid, _ in removed if count_atoms(current | {fid}) == n_atoms}
+        current |= back
+        removed = [(fid, unit) for fid, unit in removed if fid not in back]
     if n_atoms < min_atoms:
         for fid, unit in fill_candidates:
             trial = current | {fid}

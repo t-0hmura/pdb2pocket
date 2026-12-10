@@ -471,16 +471,28 @@ def test_side_chain_polarity_does_not_count_the_main_chain(tmp_path):
     assert [u.polar for uid, u in units.items() if isinstance(uid, PeptideUnit)] == [True]
 
 
-def test_fit_atom_range_keeps_a_unit_that_would_come_back():
+def test_fit_atom_range_does_not_report_a_unit_that_comes_back():
     a, b = ("s", 0, "A", (" ", 1, " ")), ("s", 0, "A", (" ", 2, " "))
     units = {a: Unit(sphere=2, polar=False, distance=5.0, reason="x"),   # removed first
              b: Unit(sphere=2, polar=True, distance=5.0, reason="x")}
 
-    def count(ids):  # a returns with b, as a disulfide partner does
-        return 10 + (20 if a in ids or b in ids else 0) + (5 if b in ids else 0)
+    def count(ids):  # a is always in the model, as a --selected-resn residue is
+        return 37 + (5 if b in ids else 0)
 
-    kept, n_atoms, removed, added = fit_atom_range(units, [], count, max_atoms=30, min_atoms=0)
-    assert (kept, n_atoms, [fid for fid, _ in removed], added) == ({a}, 30, [b], [])
+    kept, n_atoms, removed, added = fit_atom_range(units, [], count, max_atoms=40, min_atoms=0)
+    assert (kept, n_atoms, [fid for fid, _ in removed], added) == ({a}, 37, [b], [])
+
+
+def test_fit_atom_range_removes_a_disulfide_pair():
+    a, b = ("s", 0, "A", (" ", 1, " ")), ("s", 0, "A", (" ", 2, " "))
+    units = {a: Unit(sphere=2, polar=False, distance=5.0, reason="x"),
+             b: Unit(sphere=2, polar=False, distance=6.0, reason="x")}
+
+    def count(ids):  # each CYS brings the other
+        return 2 + (9 if a in ids or b in ids else 0)
+
+    kept, n_atoms, removed, added = fit_atom_range(units, [], count, max_atoms=10, min_atoms=0)
+    assert (kept, n_atoms, [fid for fid, _ in removed]) == (set(), 2, [b, a])  # farther first
 
 
 def test_fit_atom_range_fills_up_to_min_atoms_after_removals():
@@ -538,3 +550,21 @@ def test_water_on_a_metal_center_is_first_sphere(tmp_path):
 
     water = units[residues["HOH"].get_full_id()]
     assert (water.sphere, water.polar) == (1, True)
+
+
+# A center carbon 3.3 Å from the ACE 1 methyl (built on MET 1 CA) and 4.8 Å from every other heavy atom.
+ACE_SITE = (2.884, 6.153, 1.735)
+
+
+def test_end_cap_touching_a_center_with_its_methyl_is_kept_whole(tmp_path):
+    xyz = {(resseq, name): pos for _, name, _, resseq, pos in _peptide_rows()}
+    rows = [("ATOM", "CH3", "ACE", 1, xyz[(1, "CA")]), ("ATOM", "C", "ACE", 1, xyz[(1, "C")]),
+            ("ATOM", "O", "ACE", 1, xyz[(1, "O")]), ("ATOM", "H1", "ACE", 1, xyz[(1, "HA")])]
+    rows += [r for r in _peptide_rows() if r[3] >= 2]
+    rows.append(("HETATM", "C1", "LIG", 200, ACE_SITE))
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(_write_rows(tmp_path / "in.pdb", rows))], "LIG", [str(output)])
+
+    residues = _residues(output)
+    assert set(residues[("ACE", 1)]) == {"CH3", "C", "O", "H1"}
+    assert result["uncapped_boundaries"] == []

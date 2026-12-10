@@ -146,5 +146,9 @@ ION: Dict[str, int] = {
 
 WATER_RES = {"HOH", "WAT", "H2O", "DOD", "TIP", "TIP3", "SOL"}
 
+# End caps of a peptide chain: their atoms all count as main chain, and a peptide unit
+# that reaches one keeps it whole (rule selection).
+CAP_RESNAMES = {"ACE", "NME", "NHE"}
+
 # Type for cross-structure residue identity (chain, hetflag, resseq, icode, resname)
 ResidueKey = Tuple[str, str, str, str, str]
