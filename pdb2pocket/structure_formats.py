@@ -952,11 +952,11 @@ def attach_template_metadata(structure: Any, template: CoordinateTemplate) -> No
         residue.xtra.setdefault("p2r_auth_icode", record.icode)
         residue.xtra.setdefault("p2r_auth_resname", record.resname)
         residue.xtra.setdefault("p2r_auth_segid", record.segid)
-    # Residues that repeat an input ID (numbers wrapped at 10000, a repeated chain)
-    # are told apart across inputs by their order.
+    # Residues that repeat an input ID (numbers wrapped at 10000, a repeated chain,
+    # segments that differ only by segid) are told apart across inputs by their order.
     seen: dict[tuple, int] = {}
     for residue in structure.get_residues():
-        ident = residue_auth_identity(residue) + (str(residue.xtra.get("p2r_auth_segid", "")),)
+        ident = residue_auth_identity(residue)
         copy = seen.get(ident, 0)
         seen[ident] = copy + 1
         if copy:

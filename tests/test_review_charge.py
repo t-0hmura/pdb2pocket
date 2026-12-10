@@ -206,6 +206,21 @@ def test_residues_that_differ_only_by_segid_are_kept_and_counted_apart(tmp_path,
     assert multi["charge_summary"]["total_charge"] == -2.0
 
 
+@pytest.mark.parametrize("order", ["pdb-first", "cif-first"])
+def test_inputs_with_and_without_segids_select_the_same_residues(tmp_path, order):
+    seg_a = _rows(max_resseq=5, segid="PROA")
+    seg_b = _rows(max_resseq=5, segid="PROB", dz=6.0)
+    od = _xyz(seg_a, 3, "OD1")
+    lig = _het("LIG", 200, [("O1", "O", (od[0], od[1], od[2] + 3.0)), ("C1", "C", (od[0] + 1.2, od[1] + 0.6, od[2] + 3.0))],
+               segid="LIG")
+    pdb = _write_pdb(tmp_path / "s.pdb", seg_a + seg_b + lig)
+    cif = _write_cif(tmp_path / "s.cif", seg_a + seg_b + lig)
+    inputs = [pdb, cif] if order == "pdb-first" else [cif, pdb]
+    result = extract_api(inputs, "LIG", [str(tmp_path / "m1.pdb"), str(tmp_path / "m2.pdb")])
+    assert len(_asp_ids(tmp_path / "m1.pdb")) == len(_asp_ids(tmp_path / "m2.pdb")) == 2
+    assert result["charge_summary"]["total_charge"] == -2.0
+
+
 def test_per_resname_charges_list_residues_whose_charges_differ(tmp_path):
     rows = _rows(max_resseq=5)
     od = _xyz(rows, 3, "OD1")

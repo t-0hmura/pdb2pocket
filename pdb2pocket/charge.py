@@ -63,8 +63,9 @@ def _residue_key_from_res(res) -> ResidueKey:
     """
     chain_id, resseq, icode, resname = residue_auth_identity(res)
     hetflag = str(res.id[0])
-    segid = str(res.xtra.get("p2r_auth_segid", getattr(res, "segid", "")) or "").strip()
-    return (chain_id, hetflag, str(resseq), icode, resname, segid, int(res.xtra.get("p2r_auth_copy", 0)))
+    # Residues that share these IDs (and differ only by segid, or repeat a number)
+    # are told apart by their order, so inputs with and without segids match.
+    return (chain_id, hetflag, str(resseq), icode, resname, int(res.xtra.get("p2r_auth_copy", 0)))
 
 
 def _residue_key_from_fid(structure, fid: Tuple) -> ResidueKey:
