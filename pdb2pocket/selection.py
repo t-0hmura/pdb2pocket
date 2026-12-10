@@ -345,8 +345,8 @@ def fit_atom_range(
     (second sphere nonpolar → second sphere polar → first sphere nonpolar →
     second sphere chargeable → first sphere polar → first sphere chargeable),
     the farthest from the centers first. Below
-    ``min_atoms``, ``fill_candidates`` are added in order while the model stays
-    within ``max_atoms``.
+    ``min_atoms``, ``fill_candidates`` are added in order until the first one that
+    would take the model over ``max_atoms``.
 
     Returns (unit_ids, n_atoms, removed, added).
     """
@@ -368,7 +368,7 @@ def fit_atom_range(
             trial = current | {fid}
             n_trial = count_atoms(trial)
             if n_trial > max_atoms:
-                continue
+                break  # stop at the first candidate that does not fit; later ones are farther
             current, n_atoms = trial, n_trial
             added.append((fid, unit))
             if n_atoms >= min_atoms:

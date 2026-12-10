@@ -133,18 +133,18 @@ def test_fit_atom_range_removes_by_tier_then_distance():
     assert kept == {"first_polar_near"} and n_atoms == 20 and added == []
 
 
-def test_fit_atom_range_adds_in_order_and_skips_what_does_not_fit():
+def test_fit_atom_range_adds_in_order_and_stops_at_what_does_not_fit():
     units = {"a": Unit(1, True, 2.0, "shell")}
-    fill = [("big", Unit(2, True, 3.0, "hydrogen bond")), ("b", Unit(2, True, 4.0, "hydrogen bond")),
+    fill = [("b", Unit(2, True, 3.0, "hydrogen bond")), ("big", Unit(2, True, 4.0, "hydrogen bond")),
             ("c", Unit(2, False, 5.0, "nearest"))]
     sizes = {"a": 10, "big": 100, "b": 10, "c": 10}
 
     def count(ids):
         return sum(sizes[i] for i in ids)
 
-    kept, n_atoms, removed, added = fit_atom_range(units, fill, count, max_atoms=50, min_atoms=25)
-    assert [fid for fid, _ in added] == ["b", "c"]
-    assert kept == {"a", "b", "c"} and n_atoms == 30 and removed == []
+    kept, n_atoms, removed, added = fit_atom_range(units, fill, count, max_atoms=50, min_atoms=40)
+    assert [fid for fid, _ in added] == ["b"]
+    assert kept == {"a", "b"} and n_atoms == 20 and removed == []
 
 
 @pytest.mark.parametrize(
