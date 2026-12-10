@@ -4,7 +4,8 @@ Automated active-site model extraction from protein-substrate complexes.
 Example:
     pdb2pocket -i complex.pdb -c '123' -o model.pdb -l=-3
 
-Port of ``pdb2reaction extract`` (pdb2reaction 0.10.0).
+``--selection radius`` is the selection of ``pdb2reaction extract`` 0.10.0;
+``--selection rule`` (default) is defined in ``pdb2pocket.selection``.
 """
 
 from __future__ import annotations
@@ -128,7 +129,7 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
         "like '123,124' or 'A:123,B:456' (insertion codes supported), "
         "a residue-name list like 'GPP,SAM', or a chain-qualified name like "
         "'A:SAM' (all matches in chain A) / 'A:SAM:123' (one residue). "
-        "Each match starts radius expansion."
+        "Each match starts the selection."
     ),
 )
 @click.option(
@@ -141,17 +142,45 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     ),
 )
 @click.option(
+    "--selection",
+    type=click.Choice(["rule", "radius"]), default="rule", show_default=True,
+    help=(
+        "Residue selection. 'rule': residues with a heavy atom within 3.5 angstrom of a center "
+        "heavy atom, waters whose O is within 3.2 angstrom of a center N/O, salt-bridge partners "
+        "(4.0 angstrom) of the selected charged residues and residues coordinating selected metal "
+        "ions; only the main chain touching the centers is kept, and the model is fitted to "
+        "--min-atoms/--max-atoms. 'radius': -r and --radius-het2het."
+    ),
+)
+@click.option(
+    "--max-atoms",
+    type=click.IntRange(min=1), default=300, show_default=True,
+    help=(
+        "Largest model (all atoms, cap hydrogens included) for --selection rule. Above it, "
+        "residues are removed: second-sphere nonpolar, second-sphere polar, first-sphere nonpolar, "
+        "then first-sphere polar, the farthest from the centers first."
+    ),
+)
+@click.option(
+    "--min-atoms",
+    type=click.IntRange(min=0), default=0, show_default=True,
+    help=(
+        "Smallest model for --selection rule. Below it, hydrogen-bond partners (3.2 angstrom) of the "
+        "selection and then the residues nearest to the centers are added, within --max-atoms."
+    ),
+)
+@click.option(
     "-r", "--radius",
     type=click.FloatRange(min=0.0), default=2.6, show_default=True,
     help=(
-        "Cutoff (angstrom) around center atoms for active-site inclusion. "
+        "Cutoff (angstrom) around center atoms for active-site inclusion with --selection radius. "
         "0 disables radius-based expansion."
     ),
 )
 @click.option(
     "--radius-het2het",
     type=click.FloatRange(min=0.0), default=0, show_default=True,
-    help="Cutoff (angstrom) for center heteroatom (non-C/H) to neighbor heteroatom proximity. 0 is treated as 0.001 angstrom (effectively off).",
+    help="Cutoff (angstrom) for center heteroatom (non-C/H) to neighbor heteroatom proximity with --selection radius. 0 is treated as 0.001 angstrom (effectively off).",
 )
 @click.option(
     "--include-h2o/--no-include-h2o",
@@ -163,8 +192,8 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     "--exclude-backbone/--no-exclude-backbone",
     default=False, show_default=True,
     help=(
-        "Delete main-chain atoms from amino acids; only the main chain between "
-        "peptide-bonded extraction centers is kept."
+        "Delete main-chain atoms from amino acids with --selection radius; only the main chain "
+        "between peptide-bonded extraction centers is kept."
     ),
 )
 @click.option(
@@ -207,6 +236,9 @@ def cli(
     complex_pdb: Sequence[str],
     substrate_pdb: str,
     output_pdb: Sequence[str],
+    selection: str,
+    max_atoms: int,
+    min_atoms: int,
     radius: float,
     radius_het2het: float,
     include_h2o: bool,
@@ -232,6 +264,7 @@ def cli(
         allowed_values=collect_option_values(_argv, ("-i", "--input", "-o", "--output")),
         consumed_values=[*complex_pdb, *output_pdb],
     )
+    _check_selection_options(ctx, selection, max_atoms, min_atoms)
 
     # Accept space-separated multi-input / -output (``-i a.pdb b.pdb``): collect every
     # value following each -i / -o from the raw argv (a single -i may be followed by
@@ -244,6 +277,9 @@ def cli(
         complex_pdb=input_list,
         substrate_pdb=substrate_pdb,
         output_pdb=output_list,
+        selection=selection,
+        max_atoms=max_atoms,
+        min_atoms=min_atoms,
         radius=radius,
         radius_het2het=radius_het2het,
         include_h2o=include_h2o,
@@ -281,14 +317,41 @@ def cli(
             "n_link_hydrogens": result.get("n_link_hydrogens", 0),
             "files": {_Path(o).name: str(o) for o in result.get("outputs", [])},
             "center": substrate_pdb,
-            "radius": radius,
-            "exclude_backbone": exclude_backbone,
+            "selection": selection,
+            **({"max_atoms": max_atoms, "min_atoms": min_atoms} if selection == "rule"
+               else {"radius": radius, "exclude_backbone": exclude_backbone}),
             "include_h2o": include_h2o,
             "ligand_charge_input": ligand_charge,
             "input_files": [str(p) for p in input_list],
         }
         write_result_json(out_dir, result_data, command="extract")
     echo(format_elapsed("[time] Elapsed Time for Extract", time_start))
+
+
+def _check_selection_options(ctx: click.Context, selection: str, max_atoms: int, min_atoms: int) -> None:
+    """Reject options that the chosen --selection does not use."""
+    from click.core import ParameterSource
+
+    def given(name: str) -> bool:
+        return ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE
+
+    if selection == "rule":
+        unused = [flag for name, flag in (("radius", "-r/--radius"),
+                                          ("radius_het2het", "--radius-het2het"),
+                                          ("exclude_backbone", "--exclude-backbone"))
+                  if given(name)]
+        if unused:
+            raise click.UsageError(
+                f"{', '.join(unused)} apply to --selection radius; --selection rule (default) "
+                "uses fixed cutoffs and keeps only the main chain touching the centers."
+            )
+        if min_atoms > max_atoms:
+            raise click.UsageError(f"--min-atoms {min_atoms} is larger than --max-atoms {max_atoms}.")
+    else:
+        unused = [flag for name, flag in (("max_atoms", "--max-atoms"), ("min_atoms", "--min-atoms"))
+                  if given(name)]
+        if unused:
+            raise click.UsageError(f"{', '.join(unused)} apply to --selection rule.")
 
 
 def load_structure(path: str, name: str) -> PDB.Structure.Structure:
@@ -858,7 +921,7 @@ def augment_disulfides(structure, selected_ids: Set[Tuple],
 
 #   Proline augmentation (N-side neighbor inclusion; TER-aware)
 
-def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, amino_acids: Mapping[str, int] = AMINO_ACIDS):
+def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, report: bool = True, amino_acids: Mapping[str, int] = AMINO_ACIDS):
     """
     Ensure that if a selected PRO/HYP is not at the N-terminus, the immediately
     preceding (N-side) amino-acid residue is also selected.
@@ -893,7 +956,7 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, amino_
         if prev_fid not in selected_ids:
             selected_ids.add(prev_fid)
             added += 1
-    if added:
+    if added and report:
         _echo_info("[extract] Added %d N-side neighbor residues for PRO/HYP (TER-aware).", added)
 
 
@@ -945,6 +1008,153 @@ def _proline_terminal_ncaps(structure, selected_ids: Set[Tuple], *, amino_acids:
         if standard_resname(structure[fid[1]][fid[2]].child_dict[fid[3]]) in {"PRO", "HYP"}
     }
     return _center_terminal_caps(structure, pro_ids, amino_acids=amino_acids)[0]
+
+
+#   Rule-based selection (--selection rule): keep only the main chain that touches the centers
+
+RULE_NSIDE_KEEP: Set[str] = {"CA", "HA", "HA2", "HA3", "C", "O"}
+RULE_CSIDE_KEEP: Set[str] = {"N", "H", "HN", "CA", "HA", "HA2", "HA3"}
+
+
+def _peptide_neighbors(structure, fid: Tuple, *, amino_acids: Mapping[str, int] = AMINO_ACIDS):
+    """Return the peptide-bonded (N-side, C-side) amino-acid neighbors of a residue, or None."""
+    chain = structure[fid[1]][fid[2]]
+    residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+    idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+    cur = residues[idx]
+    prev_res = next((residues[j] for j in range(idx - 1, -1, -1)
+                     if standard_resname(residues[j]) in amino_acids), None)
+    next_res = next((residues[j] for j in range(idx + 1, len(residues))
+                     if standard_resname(residues[j]) in amino_acids), None)
+    if prev_res is not None and not are_peptide_adjacent(prev_res, cur, amino_acids=amino_acids):
+        prev_res = None
+    if next_res is not None and not are_peptide_adjacent(cur, next_res, amino_acids=amino_acids):
+        next_res = None
+    return prev_res, next_res
+
+
+def add_rule_backbone_neighbors(structure,
+                                selected_ids: Set[Tuple],
+                                backbone_contact_ids: Set[Tuple],
+                                center_ids: Set[Tuple],
+                                *,
+                                amino_acids: Mapping[str, int] = AMINO_ACIDS):
+    """
+    Keep the main chain of residues whose main chain touches the centers, with the
+    peptide bonds to both neighbors: the N-side neighbor keeps CA, C and O, the
+    C-side neighbor keeps N, H and CA. A neighbor added only for this keeps no side
+    chain (PRO/HYP keep the ring) and counts as neutral.
+
+    Returns (keep_ncap_ids, keep_ccap_ids, partial_ids, keep_names).
+    """
+    keep_ncap_ids: Set[Tuple] = set()
+    keep_ccap_ids: Set[Tuple] = set()
+    partial_ids: Set[Tuple] = set()
+    keep_names: Dict[Tuple, Set[str]] = {}
+    for fid in _sorted_fids_by_file_order(structure, backbone_contact_ids):
+        if fid in center_ids:
+            continue
+        keep_names.setdefault(fid, set()).update(BACKBONE_ATOMS)
+        prev_res, next_res = _peptide_neighbors(structure, fid, amino_acids=amino_acids)
+        for neighbor, keep, caps in ((prev_res, RULE_NSIDE_KEEP, keep_ncap_ids),
+                                     (next_res, RULE_CSIDE_KEEP, keep_ccap_ids)):
+            if neighbor is None:
+                caps.add(fid)
+                continue
+            nfid = neighbor.get_full_id()
+            if nfid not in selected_ids:
+                selected_ids.add(nfid)
+                if standard_resname(neighbor) not in {"PRO", "HYP"}:
+                    partial_ids.add(nfid)
+            keep_names.setdefault(nfid, set()).update(keep)
+    partial_ids -= backbone_contact_ids
+    return keep_ncap_ids, keep_ccap_ids, partial_ids, keep_names
+
+
+def apply_rule_backbone(structure,
+                        skip: Dict[Tuple, Set[str]],
+                        partial_ids: Set[Tuple],
+                        keep_names: Mapping[Tuple, Set[str]]) -> None:
+    """Restore the kept main-chain atoms and drop the side chains of partial neighbors."""
+    for fid, names in keep_names.items():
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if fid in partial_ids:
+            skip[fid] = {a.get_name() for a in res if a.get_name() not in names}
+        else:
+            skip.setdefault(fid, set()).difference_update(names)
+    _sync_hydrogens_with_parents(structure, skip)
+
+
+def _rule_build(structure,
+                unit_ids: Set[Tuple],
+                forced_ids: Set[Tuple],
+                center_ids: Set[Tuple],
+                backbone_contact_ids: Set[Tuple],
+                *,
+                report: bool = False,
+                amino_acids: Mapping[str, int] = AMINO_ACIDS):
+    """Build the truncated model for a rule-based selection.
+
+    Returns (selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, partial_ids).
+    """
+    selected_ids: Set[Tuple] = set(center_ids) | set(forced_ids) | set(unit_ids)
+    augment_disulfides(structure, selected_ids)
+    keep_ncap_ids, keep_ccap_ids = _center_terminal_caps(structure, center_ids, amino_acids=amino_acids)
+    kn, kc, partial_ids, keep_names = add_rule_backbone_neighbors(
+        structure, selected_ids, backbone_contact_ids & selected_ids, center_ids,
+        amino_acids=amino_acids,
+    )
+    keep_ncap_ids |= kn
+    keep_ccap_ids |= kc
+    augment_proline_prev_neighbor(structure, selected_ids, report=report, amino_acids=amino_acids)
+    keep_ncap_ids |= _proline_terminal_ncaps(structure, selected_ids, amino_acids=amino_acids)
+    skip_map = mark_atoms_to_skip(
+        structure, selected_ids, center_ids, True, keep_ncap_ids, keep_ccap_ids,
+        amino_acids=amino_acids,
+    )
+    apply_rule_backbone(structure, skip_map, partial_ids, keep_names)
+    return selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, partial_ids
+
+
+def _rule_atom_count(structure, unit_ids, forced_ids, center_ids, backbone_contact_ids,
+                     add_linkh: bool, *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> int:
+    """Number of output atoms (cap hydrogens included when add_linkh) of a rule-based model."""
+    selected_ids, skip_map, _, _, _ = _rule_build(
+        structure, set(unit_ids), forced_ids, center_ids, backbone_contact_ids,
+        amino_acids=amino_acids,
+    )
+    kept = sum(
+        1 for fid in selected_ids
+        for a in structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if a.get_name() not in skip_map.get(fid, set())
+    )
+    if add_linkh:
+        kept += len(compute_linkH_atoms(structure, selected_ids, skip_map))
+    return kept
+
+
+def _report_rule_selection(structure, units, unit_ids, removed, added, n_atoms, max_atoms, min_atoms,
+                           tag: str = "[extract]") -> None:
+    from pdb2pocket.selection import TIER_NAMES
+
+    first = sum(1 for u in units.values() if u.sphere == 1)
+    _echo_info("%s Rule selection: %d first-sphere and %d second-sphere residues/waters.",
+               tag, first, len(units) - first)
+    for fid, unit in removed:
+        _echo_info("%s   removed %s (%s, %.2f angstrom) to stay within --max-atoms %d.",
+                   tag, _fmt_fid(structure, fid), TIER_NAMES[unit.tier], unit.distance, max_atoms)
+    for fid, unit in added:
+        _echo_info("%s   added %s (%s, %.2f angstrom) to reach --min-atoms %d.",
+                   tag, _fmt_fid(structure, fid), unit.reason, unit.distance, min_atoms)
+    _echo_info("%s Rule selection: %d atoms (range %d-%d).", tag, n_atoms, min_atoms, max_atoms, level=1)
+    if n_atoms > max_atoms:
+        raise ValueError(
+            f"{tag} The centers and --selected-resn alone give {n_atoms} atoms, "
+            f"more than --max-atoms {max_atoms}."
+        )
+    if n_atoms < min_atoms:
+        _echo_warning("%s The model has %d atoms, fewer than --min-atoms %d: no more residues "
+                      "fit within --max-atoms %d.", tag, n_atoms, min_atoms, max_atoms)
 
 
 #   Backbone-contact neighbor augmentation (exclude_backbone == False; TER-aware)
@@ -1225,7 +1435,7 @@ def compute_linkH_atoms(structure,
 
     Rules
     -----
-    * Normal residues: place H along **CB→CA**, **CA→N**, **CA→C** if partner was removed.
+    * Normal residues: place H along **CB→CA**, **CA→N**, **CA→C**, **CA→CB** if partner was removed.
     * PRO/HYP: place H along **CA→C** only.
     * Parent atom **must be Carbon**; H is placed along (parent → removed_partner) at **1.09 Å**.
 
@@ -1268,6 +1478,7 @@ def compute_linkH_atoms(structure,
             _add_if_cut("CB", "CA")
             _add_if_cut("CA", "N")
             _add_if_cut("CA", "C")
+            _add_if_cut("CA", "CB")  # neighbors kept only for a peptide bond (--selection rule)
 
     return link_coords
 
@@ -1483,7 +1694,7 @@ def _compute_linkH_defs(structure,
 
     Returns
     -------
-    list of ((ResidueKey, cut_type), (x, y, z)), where cut_type ∈ {"CB-CA","CA-N","CA-C"}.
+    list of ((ResidueKey, cut_type), (x, y, z)), where cut_type ∈ {"CB-CA","CA-N","CA-C","CA-CB"}.
     Ordering is by residue file order, then by cut_type in the sequence above.
     """
     out: List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]] = []
@@ -1519,6 +1730,7 @@ def _compute_linkH_defs(structure,
             _maybe("CB", "CA", "CB-CA")
             _maybe("CA", "N",  "CA-N")
             _maybe("CA", "C",  "CA-C")
+            _maybe("CA", "CB", "CA-CB")
 
 
     return out
@@ -1547,6 +1759,99 @@ def _guard_extract_output_paths(args) -> None:
                     raise click.UsageError(
                         f"Input {source} physically aliases extract output {destination}."
                     )
+
+
+def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int] = AMINO_ACIDS):
+    """Rule-based selection for several structures: the rules are applied to every model,
+    merged by residue, fitted to the atom range on model #1, and built per model.
+
+    Returns (selected_ids_per_struct, skip_maps_per_struct, substrate_idsets_per_struct,
+    keep_ncap_union, keep_ccap_union, neutral_keys).
+    """
+    from pdb2pocket.selection import Unit, classify_residues, fit_atom_range
+
+    merged: Dict[ResidueKey, Unit] = {}
+    bb_keys: Set[ResidueKey] = set()
+    fill_rank: Dict[ResidueKey, Tuple[int, float]] = {}
+    fill_unit: Dict[ResidueKey, Unit] = {}
+    for st, subs in zip(structs, subs_per_struct):
+        units, bb_ids, fill = classify_residues(st, subs, args.include_h2o, amino_acids=amino_acids)
+        for fid, unit in units.items():
+            key = _residue_key_from_fid(st, fid)
+            seen = merged.get(key)
+            if seen is None:
+                merged[key] = Unit(unit.sphere, unit.polar, unit.distance, unit.reason)
+            else:
+                seen.sphere = min(seen.sphere, unit.sphere)
+                seen.polar = seen.polar or unit.polar
+                seen.distance = min(seen.distance, unit.distance)
+        bb_keys |= _fids_to_keys(st, bb_ids)
+        for fid, unit in fill:
+            key = _residue_key_from_fid(st, fid)
+            rank = (0 if unit.reason == "hydrogen bond" else 1, unit.distance)
+            if key not in fill_rank or rank < fill_rank[key]:
+                fill_rank[key] = rank
+                fill_unit[key] = unit
+    fill_keys = sorted((k for k in fill_rank if k not in merged), key=lambda k: (fill_rank[k], k))
+
+    forced_keys: Set[ResidueKey] = set()
+    if getattr(args, "selected_resn", ""):
+        for st in structs:
+            forced_keys |= {_residue_key_from_res(r) for r in resolve_substrate_residues(st, args.selected_resn)}
+
+    st0 = structs[0]
+    key2fid0, _ = _build_key_maps(st0)
+    centers0 = {r.get_full_id() for r in subs_per_struct[0]}
+    forced0 = _keys_to_fids(st0, forced_keys)
+    bb0 = _keys_to_fids(st0, bb_keys)
+    units0 = {key2fid0[k]: u for k, u in merged.items()}
+    fill0 = [(key2fid0[k], fill_unit[k]) for k in fill_keys]
+    unit_ids0, n_atoms, removed, added = fit_atom_range(
+        units0, fill0,
+        lambda ids: _rule_atom_count(st0, ids, forced0, centers0, bb0, args.add_linkh, amino_acids=amino_acids),
+        args.max_atoms, args.min_atoms,
+    )
+    _report_rule_selection(st0, units0, unit_ids0, removed, added, n_atoms,
+                           args.max_atoms, args.min_atoms, tag="[extract:multi]")
+    unit_keys = _fids_to_keys(st0, unit_ids0)
+
+    def build_all(keys: Set[ResidueKey]):
+        built = []
+        for st, subs in zip(structs, subs_per_struct):
+            centers = {r.get_full_id() for r in subs}
+            built.append((st, centers, _rule_build(
+                st, _keys_to_fids(st, keys), _keys_to_fids(st, forced_keys), centers,
+                _keys_to_fids(st, bb_keys), report=False, amino_acids=amino_acids,
+            )))
+        return built
+
+    # Union the per-model selections (disulfide and PRO/HYP neighbors), then rebuild.
+    first = build_all(unit_keys)
+    union_keys: Set[ResidueKey] = set()
+    partial_keys: Set[ResidueKey] = set()
+    full_keys: Set[ResidueKey] = set()
+    for st, centers, (sel, _skip, _kn, _kc, partial) in first:
+        union_keys |= _fids_to_keys(st, sel - centers)
+        partial_keys |= _fids_to_keys(st, partial)
+        full_keys |= _fids_to_keys(st, sel - partial)
+    partial_keys -= full_keys
+    final = build_all((union_keys - partial_keys) | (unit_keys & partial_keys))
+
+    selected_ids_per_struct: List[Set[Tuple]] = []
+    skip_maps_per_struct: List[Dict[Tuple, Set[str]]] = []
+    substrate_idsets_per_struct: List[Set[Tuple]] = []
+    keep_ncap_union: Set[ResidueKey] = set()
+    keep_ccap_union: Set[ResidueKey] = set()
+    neutral_keys: Set[ResidueKey] = set()
+    for st, centers, (sel, skip, kn, kc, partial) in final:
+        selected_ids_per_struct.append(sel)
+        skip_maps_per_struct.append(skip)
+        substrate_idsets_per_struct.append(centers)
+        keep_ncap_union |= _fids_to_keys(st, kn)
+        keep_ccap_union |= _fids_to_keys(st, kc)
+        neutral_keys |= _fids_to_keys(st, partial)
+    return (selected_ids_per_struct, skip_maps_per_struct, substrate_idsets_per_struct,
+            keep_ncap_union, keep_ccap_union, neutral_keys)
 
 
 def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Dict[str, Any]:
@@ -1590,92 +1895,99 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
     # Substrates per structure (PDB-path -> first only, then propagate by IDs)
     subs_per_struct: List[List[PDB.Residue.Residue]] = _substrate_residues_for_structs(structs, args.substrate_pdb)
 
-    union_sel_keys: Set[ResidueKey] = set()
-    union_bb_contact_keys: Set[ResidueKey] = set()
+    neutral_keys: Set[ResidueKey] = set()
+    if getattr(args, "selection", "rule") == "rule":
+        (selected_ids_per_struct, skip_maps_per_struct, substrate_idsets_per_struct,
+         keep_ncap_union, keep_ccap_union, neutral_keys) = _rule_multi(
+            structs, subs_per_struct, args, amino_acids=amino_acids,
+        )
+    else:
+        union_sel_keys: Set[ResidueKey] = set()
+        union_bb_contact_keys: Set[ResidueKey] = set()
 
-    for st, subs in zip(structs, subs_per_struct):
-        selected_ids, bb_contact_ids = select_residues(st, subs, args.radius, args.radius_het2het, args.include_h2o, args.exclude_backbone, amino_acids=amino_acids)
-        union_sel_keys |= _fids_to_keys(st, selected_ids)
-        union_bb_contact_keys |= _fids_to_keys(st, bb_contact_ids)
-
-    _echo_info("[extract:multi] Initial union selection: %d residues; backbone-contact: %d residues.",
-                 len(union_sel_keys), len(union_bb_contact_keys))
-
-    # 1a) Force-include residues via --selected-resn (OR across structures)
-    if getattr(args, "selected_resn", ""):
-        forced_union: Set[ResidueKey] = set()
-        for st in structs:
-            forced_res = resolve_substrate_residues(st, args.selected_resn)
-            forced_union |= {_residue_key_from_res(r) for r in forced_res}
-        if forced_union:
-            _echo_info("[extract:multi] Force-include (--selected-resn): +%d residues.", len(forced_union))
-            union_sel_keys |= forced_union
-
-    dis_keys_union: Set[ResidueKey] = set()
-    for st in structs:
-        dis_keys_union |= _disulfide_partner_keys(st, union_sel_keys, DISULFIDE_CUTOFF)
-    if dis_keys_union:
-        _echo_info("[extract:multi] Disulfide partner addition (union): +%d residues.", len(dis_keys_union))
-    union_sel_keys |= dis_keys_union
-
-    keep_ncap_union: Set[ResidueKey] = set()
-    keep_ccap_union: Set[ResidueKey] = set()
-    for st, subs in zip(structs, subs_per_struct):
-        kn_fids, kc_fids = _center_terminal_caps(st, {r.get_full_id() for r in subs}, amino_acids=amino_acids)
-        keep_ncap_union |= _fids_to_keys(st, kn_fids)
-        keep_ccap_union |= _fids_to_keys(st, kc_fids)
-    if not args.exclude_backbone and union_bb_contact_keys:
-        added_neighbor_union: Set[ResidueKey] = set()
         for st, subs in zip(structs, subs_per_struct):
-            sel_ids = _keys_to_fids(st, union_sel_keys)
-            bb_ids = _keys_to_fids(st, union_bb_contact_keys & _fids_to_keys(st, sel_ids))
-            sub_ids = {r.get_full_id() for r in subs}
-            # single call performs neighbor augmentation and returns cap-preservation flags
-            kn_fids, kc_fids = augment_backbone_contact_neighbors(
-                st, sel_ids, bb_ids, sub_ids, report=False,
-                amino_acids=amino_acids,
-            )
-            after_keys = _fids_to_keys(st, sel_ids)
-            added_neighbor_union |= (after_keys - union_sel_keys)
+            selected_ids, bb_contact_ids = select_residues(st, subs, args.radius, args.radius_het2het, args.include_h2o, args.exclude_backbone, amino_acids=amino_acids)
+            union_sel_keys |= _fids_to_keys(st, selected_ids)
+            union_bb_contact_keys |= _fids_to_keys(st, bb_contact_ids)
+
+        _echo_info("[extract:multi] Initial union selection: %d residues; backbone-contact: %d residues.",
+                     len(union_sel_keys), len(union_bb_contact_keys))
+
+        # 1a) Force-include residues via --selected-resn (OR across structures)
+        if getattr(args, "selected_resn", ""):
+            forced_union: Set[ResidueKey] = set()
+            for st in structs:
+                forced_res = resolve_substrate_residues(st, args.selected_resn)
+                forced_union |= {_residue_key_from_res(r) for r in forced_res}
+            if forced_union:
+                _echo_info("[extract:multi] Force-include (--selected-resn): +%d residues.", len(forced_union))
+                union_sel_keys |= forced_union
+
+        dis_keys_union: Set[ResidueKey] = set()
+        for st in structs:
+            dis_keys_union |= _disulfide_partner_keys(st, union_sel_keys, DISULFIDE_CUTOFF)
+        if dis_keys_union:
+            _echo_info("[extract:multi] Disulfide partner addition (union): +%d residues.", len(dis_keys_union))
+        union_sel_keys |= dis_keys_union
+
+        keep_ncap_union: Set[ResidueKey] = set()
+        keep_ccap_union: Set[ResidueKey] = set()
+        for st, subs in zip(structs, subs_per_struct):
+            kn_fids, kc_fids = _center_terminal_caps(st, {r.get_full_id() for r in subs}, amino_acids=amino_acids)
             keep_ncap_union |= _fids_to_keys(st, kn_fids)
             keep_ccap_union |= _fids_to_keys(st, kc_fids)
-        if added_neighbor_union:
-            _echo_info("[extract:multi] Backbone-contact neighbor addition (union): +%d residues.",
-                         len(added_neighbor_union))
-        union_sel_keys |= added_neighbor_union
+        if not args.exclude_backbone and union_bb_contact_keys:
+            added_neighbor_union: Set[ResidueKey] = set()
+            for st, subs in zip(structs, subs_per_struct):
+                sel_ids = _keys_to_fids(st, union_sel_keys)
+                bb_ids = _keys_to_fids(st, union_bb_contact_keys & _fids_to_keys(st, sel_ids))
+                sub_ids = {r.get_full_id() for r in subs}
+                # single call performs neighbor augmentation and returns cap-preservation flags
+                kn_fids, kc_fids = augment_backbone_contact_neighbors(
+                    st, sel_ids, bb_ids, sub_ids, report=False,
+                    amino_acids=amino_acids,
+                )
+                after_keys = _fids_to_keys(st, sel_ids)
+                added_neighbor_union |= (after_keys - union_sel_keys)
+                keep_ncap_union |= _fids_to_keys(st, kn_fids)
+                keep_ccap_union |= _fids_to_keys(st, kc_fids)
+            if added_neighbor_union:
+                _echo_info("[extract:multi] Backbone-contact neighbor addition (union): +%d residues.",
+                             len(added_neighbor_union))
+            union_sel_keys |= added_neighbor_union
 
-    pro_prev_add_union: Set[ResidueKey] = set()
-    for st in structs:
-        sel_ids = _keys_to_fids(st, union_sel_keys)
-        augment_proline_prev_neighbor(st, sel_ids, amino_acids=amino_acids)
-        added = _fids_to_keys(st, sel_ids) - union_sel_keys
-        pro_prev_add_union |= added
-    if pro_prev_add_union:
-        _echo_info("[extract:multi] PRO/HYP N-side neighbor addition (union): +%d residues.",
-                     len(pro_prev_add_union))
-    union_sel_keys |= pro_prev_add_union
-    for st in structs:
-        keep_ncap_union |= _fids_to_keys(
-            st, _proline_terminal_ncaps(st, _keys_to_fids(st, union_sel_keys), amino_acids=amino_acids)
-        )
+        pro_prev_add_union: Set[ResidueKey] = set()
+        for st in structs:
+            sel_ids = _keys_to_fids(st, union_sel_keys)
+            augment_proline_prev_neighbor(st, sel_ids, amino_acids=amino_acids)
+            added = _fids_to_keys(st, sel_ids) - union_sel_keys
+            pro_prev_add_union |= added
+        if pro_prev_add_union:
+            _echo_info("[extract:multi] PRO/HYP N-side neighbor addition (union): +%d residues.",
+                         len(pro_prev_add_union))
+        union_sel_keys |= pro_prev_add_union
+        for st in structs:
+            keep_ncap_union |= _fids_to_keys(
+                st, _proline_terminal_ncaps(st, _keys_to_fids(st, union_sel_keys), amino_acids=amino_acids)
+            )
 
-    # ==== Build skip maps per structure (using unified selection and cap-keep flags) ====
-    selected_ids_per_struct: List[Set[Tuple]] = []
-    skip_maps_per_struct: List[Dict[Tuple, Set[str]]] = []
-    substrate_idsets_per_struct: List[Set[Tuple]] = []
+        # ==== Build skip maps per structure (using unified selection and cap-keep flags) ====
+        selected_ids_per_struct: List[Set[Tuple]] = []
+        skip_maps_per_struct: List[Dict[Tuple, Set[str]]] = []
+        substrate_idsets_per_struct: List[Set[Tuple]] = []
 
-    for st, subs in zip(structs, subs_per_struct):
-        sel_fids = _keys_to_fids(st, union_sel_keys)
-        selected_ids_per_struct.append(sel_fids)
-        sub_ids = {r.get_full_id() for r in subs}
-        substrate_idsets_per_struct.append(sub_ids)
-        kn_fids = _keys_to_fids(st, keep_ncap_union)
-        kc_fids = _keys_to_fids(st, keep_ccap_union)
-        skip_map = mark_atoms_to_skip(
-            st, sel_fids, sub_ids, args.exclude_backbone, kn_fids, kc_fids,
-            amino_acids=amino_acids,
-        )
-        skip_maps_per_struct.append(skip_map)
+        for st, subs in zip(structs, subs_per_struct):
+            sel_fids = _keys_to_fids(st, union_sel_keys)
+            selected_ids_per_struct.append(sel_fids)
+            sub_ids = {r.get_full_id() for r in subs}
+            substrate_idsets_per_struct.append(sub_ids)
+            kn_fids = _keys_to_fids(st, keep_ncap_union)
+            kc_fids = _keys_to_fids(st, keep_ccap_union)
+            skip_map = mark_atoms_to_skip(
+                st, sel_fids, sub_ids, args.exclude_backbone, kn_fids, kc_fids,
+                amino_acids=amino_acids,
+            )
+            skip_maps_per_struct.append(skip_map)
 
     def _skip_names_by_key(st, skip_map):
         return {
@@ -1777,6 +2089,7 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
         getattr(args, "ligand_charge", None),
         keep_ncap_ids=_keys_to_fids(structs[0], keep_ncap_union),
         keep_ccap_ids=_keys_to_fids(structs[0], keep_ccap_union),
+        neutral_ids=_keys_to_fids(structs[0], neutral_keys),
         amino_acids=amino_acids,
     )
 
@@ -1885,6 +2198,13 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
             "use the 'pdb2pocket' CLI or extract_api() for keyword API."
         )
 
+    if not hasattr(args, "selection"):
+        args.selection = "rule"
+    if not hasattr(args, "max_atoms"):
+        args.max_atoms = 300
+    if not hasattr(args, "min_atoms"):
+        args.min_atoms = 0
+
     amino_acids = AMINO_ACIDS.copy()
     _mod_res = getattr(args, 'modified_residue', '') or ''
     if _mod_res:
@@ -1907,13 +2227,20 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
         args.radius_het2het = 0.001
 
     # Log extract options
-    _echo_info("[extract] Options: radius=%.2f, radius_het2het=%.2f, "
-               "include_h2o=%s, exclude_backbone=%s, add_linkh=%s, "
-               "selected_resn='%s'",
-               args.radius, args.radius_het2het,
-               args.include_h2o, args.exclude_backbone,
-               getattr(args, 'add_linkh', False),
-               getattr(args, 'selected_resn', ''))
+    if getattr(args, "selection", "rule") == "rule":
+        _echo_info("[extract] Options: selection=rule, max_atoms=%d, min_atoms=%d, "
+                   "include_h2o=%s, add_linkh=%s, selected_resn='%s'",
+                   args.max_atoms, args.min_atoms, args.include_h2o,
+                   getattr(args, 'add_linkh', False),
+                   getattr(args, 'selected_resn', ''))
+    else:
+        _echo_info("[extract] Options: radius=%.2f, radius_het2het=%.2f, "
+                   "include_h2o=%s, exclude_backbone=%s, add_linkh=%s, "
+                   "selected_resn='%s'",
+                   args.radius, args.radius_het2het,
+                   args.include_h2o, args.exclude_backbone,
+                   getattr(args, 'add_linkh', False),
+                   getattr(args, 'selected_resn', ''))
 
     # default output names
     if args.output_pdb is None:
@@ -1937,56 +2264,81 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
         _echo_info("[extract] Center residues matched: resseq %s",
                      [r.id[1] for r in substrate_residues])
 
-        selected_ids, backbone_contact_ids = select_residues(
-            complex_struct, substrate_residues,
-            args.radius, args.radius_het2het,
-            args.include_h2o,
-            args.exclude_backbone,
-            amino_acids=amino_acids,
-        )
+        neutral_ids: Set[Tuple] = set()
+        if getattr(args, "selection", "rule") == "rule":
+            from pdb2pocket.selection import classify_residues, fit_atom_range
 
-        # Force-include residues via --selected-resn
-        if getattr(args, "selected_resn", ""):
-            forced_res = resolve_substrate_residues(complex_struct, args.selected_resn)
-            add_n = 0
-            for r in forced_res:
-                fid = r.get_full_id()
-                if fid not in selected_ids:
-                    selected_ids.add(fid)
-                    add_n += 1
-            if add_n:
-                _echo_info("[extract] Force-include (--selected-resn): +%d residues.", add_n)
-
-        augment_disulfides(complex_struct, selected_ids)
-
-        # Terminal groups of centers, then backbone-contact context (if enabled)
-        keep_ncap_ids, keep_ccap_ids = _center_terminal_caps(complex_struct, substrate_ids, amino_acids=amino_acids)
-        if not args.exclude_backbone and backbone_contact_ids:
-            kn, kc = augment_backbone_contact_neighbors(
-                complex_struct,
-                selected_ids,
-                backbone_contact_ids,
-                substrate_ids,
+            forced_ids: Set[Tuple] = set()
+            if getattr(args, "selected_resn", ""):
+                forced_ids = {r.get_full_id() for r in resolve_substrate_residues(complex_struct, args.selected_resn)}
+            units, backbone_contact_ids, fill = classify_residues(
+                complex_struct, substrate_residues, args.include_h2o, amino_acids=amino_acids,
+            )
+            unit_ids, n_atoms, removed, added = fit_atom_range(
+                units, fill,
+                lambda ids: _rule_atom_count(complex_struct, ids, forced_ids, substrate_ids,
+                                             backbone_contact_ids, args.add_linkh, amino_acids=amino_acids),
+                args.max_atoms, args.min_atoms,
+            )
+            _report_rule_selection(complex_struct, units, unit_ids, removed, added, n_atoms,
+                                   args.max_atoms, args.min_atoms)
+            selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, neutral_ids = _rule_build(
+                complex_struct, unit_ids, forced_ids, substrate_ids, backbone_contact_ids,
+                report=True, amino_acids=amino_acids,
+            )
+            raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
+            _echo_info("[extract] Raw atoms: %d", raw, level=1)
+        else:
+            selected_ids, backbone_contact_ids = select_residues(
+                complex_struct, substrate_residues,
+                args.radius, args.radius_het2het,
+                args.include_h2o,
+                args.exclude_backbone,
                 amino_acids=amino_acids,
             )
-            keep_ncap_ids.update(kn)
-            keep_ccap_ids.update(kc)
 
-        # Ensure PRO's N-side neighbor is included (TER-aware)
-        augment_proline_prev_neighbor(complex_struct, selected_ids, amino_acids=amino_acids)
-        keep_ncap_ids |= _proline_terminal_ncaps(complex_struct, selected_ids, amino_acids=amino_acids)
+            # Force-include residues via --selected-resn
+            if getattr(args, "selected_resn", ""):
+                forced_res = resolve_substrate_residues(complex_struct, args.selected_resn)
+                add_n = 0
+                for r in forced_res:
+                    fid = r.get_full_id()
+                    if fid not in selected_ids:
+                        selected_ids.add(fid)
+                        add_n += 1
+                if add_n:
+                    _echo_info("[extract] Force-include (--selected-resn): +%d residues.", add_n)
 
-        # Atom counts
-        raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
-        _echo_info("[extract] Raw atoms: %d", raw, level=1)
+            augment_disulfides(complex_struct, selected_ids)
 
-        skip_map = mark_atoms_to_skip(
-            complex_struct, selected_ids, substrate_ids,
-            args.exclude_backbone,
-            keep_ncap_ids,
-            keep_ccap_ids,
-            amino_acids=amino_acids,
-        )
+            # Terminal groups of centers, then backbone-contact context (if enabled)
+            keep_ncap_ids, keep_ccap_ids = _center_terminal_caps(complex_struct, substrate_ids, amino_acids=amino_acids)
+            if not args.exclude_backbone and backbone_contact_ids:
+                kn, kc = augment_backbone_contact_neighbors(
+                    complex_struct,
+                    selected_ids,
+                    backbone_contact_ids,
+                    substrate_ids,
+                    amino_acids=amino_acids,
+                )
+                keep_ncap_ids.update(kn)
+                keep_ccap_ids.update(kc)
+
+            # Ensure PRO's N-side neighbor is included (TER-aware)
+            augment_proline_prev_neighbor(complex_struct, selected_ids, amino_acids=amino_acids)
+            keep_ncap_ids |= _proline_terminal_ncaps(complex_struct, selected_ids, amino_acids=amino_acids)
+
+            # Atom counts
+            raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
+            _echo_info("[extract] Raw atoms: %d", raw, level=1)
+
+            skip_map = mark_atoms_to_skip(
+                complex_struct, selected_ids, substrate_ids,
+                args.exclude_backbone,
+                keep_ncap_ids,
+                keep_ccap_ids,
+                amino_acids=amino_acids,
+            )
 
         _report_truncated_centers(complex_struct, substrate_ids, skip_map, amino_acids=amino_acids)
         uncapped_cuts = _find_uncapped_boundary_cuts(complex_struct, selected_ids, skip_map)
@@ -2024,6 +2376,7 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
             complex_struct, selected_ids, substrate_ids, getattr(args, "ligand_charge", None),
             keep_ncap_ids=keep_ncap_ids,
             keep_ccap_ids=keep_ccap_ids,
+            neutral_ids=neutral_ids,
             amino_acids=amino_acids,
         )
 
@@ -2109,7 +2462,10 @@ def extract_api(complex_pdb: List[str],
                    selected_resn: str = "",
                    modified_residue: str = "",
                    ligand_charge: Optional[float | str | Dict[str, float]] = None,
-                   verbose: bool = False) -> Dict[str, Any]:
+                   verbose: bool = False,
+                   selection: str = "rule",
+                   max_atoms: int = 300,
+                   min_atoms: int = 0) -> Dict[str, Any]:
     """
     Convenience API for programmatic use.
 
@@ -2146,6 +2502,11 @@ def extract_api(complex_pdb: List[str],
     verbose : bool
         Retained API field. Console output follows the active global CLI
         verbosity context.
+    selection : str
+        'rule' (default) or 'radius'. With 'rule', radius, radius_het2het and
+        exclude_backbone are not used.
+    max_atoms, min_atoms : int
+        Atom range of the model for selection='rule' (cap hydrogens included).
 
     Returns
     -------
@@ -2154,6 +2515,10 @@ def extract_api(complex_pdb: List[str],
     """
     if not output:
         output = ['model.pdb']
+    if selection not in ("rule", "radius"):
+        raise ValueError(f"selection must be 'rule' or 'radius', not {selection!r}")
+    if selection == "rule" and min_atoms > max_atoms:
+        raise ValueError(f"min_atoms {min_atoms} is larger than max_atoms {max_atoms}")
     ns = argparse.Namespace(
         complex_pdb=complex_pdb,
         substrate_pdb=center,
@@ -2167,6 +2532,9 @@ def extract_api(complex_pdb: List[str],
         modified_residue=modified_residue,
         ligand_charge=ligand_charge,
         verbose=verbose,
+        selection=selection,
+        max_atoms=max_atoms,
+        min_atoms=min_atoms,
     )
     return extract(ns, api=True)
 

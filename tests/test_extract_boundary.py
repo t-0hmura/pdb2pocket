@@ -296,7 +296,8 @@ def _extract(tmp_path, n_inputs=1, **options):
     for source in sources:
         _write_peptide(source)
     result = extract_api(
-        [str(path) for path in sources], output=[str(path) for path in outputs], **options
+        [str(path) for path in sources], output=[str(path) for path in outputs],
+        selection="radius", **options
     )
     return sources[0], outputs, result
 
@@ -477,7 +478,8 @@ def _extract_pro_termini(tmp_path, layout, n_inputs, **options):
     sources = [_write_pro_termini(tmp_path / f"{layout}_{i}", layout) for i in range(n_inputs)]
     outputs = [tmp_path / f"{layout}_model_{i}.pdb" for i in range(n_inputs)]
     result = extract_api(
-        [str(path) for path in sources], output=[str(path) for path in outputs], **options
+        [str(path) for path in sources], output=[str(path) for path in outputs],
+        selection="radius", **options
     )
     atoms, caps = _read_model(outputs[0])
     return set(atoms), len(caps), result

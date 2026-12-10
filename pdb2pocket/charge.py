@@ -191,6 +191,7 @@ def compute_charge_summary(structure,
                            keep_ncap_ids: Set[Tuple] | None = None,
                            keep_ccap_ids: Set[Tuple] | None = None,
                            *,
+                           neutral_ids: Set[Tuple] | None = None,
                            amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Dict[str, Any]:
     """
     Compute model charge summary.
@@ -203,6 +204,8 @@ def compute_charge_summary(structure,
         Residues included in the model.
     substrate_ids : set[tuple]
         Residues designated as substrate.
+    neutral_ids : set[tuple] | None
+        Amino-acid residues counted as neutral (main-chain fragments without side chain).
     ligand_charge : float | str | dict[str,float] | None
         - float: total charge to assign across **unknown residues** (preferring unknown substrate).
         - str  : numeric string (total) or mapping like 'GPP:-3,SAM:1' (per‑resname).
@@ -220,6 +223,7 @@ def compute_charge_summary(structure,
     """
     keep_ncap_ids = keep_ncap_ids or set()
     keep_ccap_ids = keep_ccap_ids or set()
+    neutral_ids = neutral_ids or set()
     terminal_corrections: List[Tuple[str, Any, int]] = []
 
     per_map: Dict[ResidueKey, float] = {}
@@ -240,6 +244,8 @@ def compute_charge_summary(structure,
         key = _residue_key_from_res(res)
         if rn in WATER_RES:
             q = 0.0
+        elif fid in neutral_ids:
+            q = 0.0  # main-chain fragment without its side chain (--selection rule)
         elif rn in amino_acids:
             q = float(amino_acids[rn])
             # Terminal-cap charge: a residue at a true chain terminus whose

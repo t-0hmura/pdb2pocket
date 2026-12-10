@@ -59,6 +59,7 @@ def test_amino_acid_centers_preserve_contiguous_peptide(tmp_path, n_inputs):
         center="A:PRD,A:CYS:112,A:ASP:114",
         output=[str(path) for path in outputs],
         radius=2.6,
+        selection="radius",
     )
 
     for output in outputs:
@@ -81,7 +82,7 @@ def test_zero_radius_cuts_isolated_amino_acid_center_like_other_residues(
     source.write_text(_linear_peptide_pdb(), encoding="utf-8")
     result = extract_api(
         [str(source)], center="A:CYS:112", output=[str(output)],
-        radius=0.0, exclude_backbone=exclude_backbone,
+        radius=0.0, exclude_backbone=exclude_backbone, selection="radius",
     )
 
     atoms = _residue_atoms(output)
@@ -114,6 +115,7 @@ def test_model_boundary_warns_for_covalent_cut_without_cap_position(
         output=[str(tmp_path / "model.pdb")],
         radius=0.0,
         add_linkh=add_linkh,
+        selection="radius",
     )
 
     warning = capsys.readouterr().err
@@ -371,8 +373,8 @@ def test_modified_residue_overrides_existing_charge_for_one_extract_call(tmp_pat
     )
     args = ([str(source)], "LYS,ZZZ")
     overridden = extract_api(*args, [str(tmp_path / "override.pdb")],
-                             modified_residue="lys:0,ZZZ:-2")
-    baseline = extract_api(*args, [str(tmp_path / "normal.pdb")])
+                             modified_residue="lys:0,ZZZ:-2", selection="radius")
+    baseline = extract_api(*args, [str(tmp_path / "normal.pdb")], selection="radius")
     assert overridden["charge_summary"]["total_charge"] == -2
     assert baseline["charge_summary"]["total_charge"] == 1
     assert AMINO_ACIDS["LYS"] == 1

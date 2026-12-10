@@ -1,0 +1,215 @@
+"""Tests for the rule-based selection (``--selection rule``, the default)."""
+
+from __future__ import annotations
+
+import pytest
+from click.testing import CliRunner
+
+from pdb2pocket.extract import cli, extract_api
+from pdb2pocket.selection import Unit, fit_atom_range
+from test_extract_boundary import _PEPTIDE, _atom_line
+
+# A center carbon 3.0 Å from the ALA 2 main-chain O and from no other heavy atom.
+BACKBONE_SITE = (10.259, 3.981, -5.061)
+# A center carbon 3.2–3.4 Å from the GLU 12 carboxylate; LYS 14 NZ (salt bridge
+# with GLU 12, 2.7 Å) is 4.7 Å away.
+GLU_SITE = (25.065, -3.546, 17.205)
+
+
+def _write(path, ligand, waters=()):
+    lines = []
+    serial = 0
+    for serial, row in enumerate(_PEPTIDE.splitlines(), start=1):
+        resseq, resname, name, x, y, z = row.split()
+        lines.append(_atom_line("ATOM", serial, name, resname, int(resseq), (float(x), float(y), float(z)), name[0]))
+    lines.append("TER\n")
+    for name, xyz in ligand:
+        serial += 1
+        lines.append(_atom_line("HETATM", serial, name, "LIG", 200, xyz, name[0]))
+    for index, xyz in enumerate(waters, start=1):
+        serial += 1
+        lines.append(_atom_line("HETATM", serial, "O", "HOH", 300 + index, xyz, "O"))
+    path.write_text("".join(lines) + "END\n", encoding="utf-8")
+    return path
+
+
+def _residues(path):
+    """{(resname, resseq): [atom names]} of the peptide and waters in a model."""
+    out = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith(("ATOM", "HETATM")) and line[17:20].strip() not in {"LKH", "LIG"}:
+            out.setdefault((line[17:20].strip(), int(line[22:26])), []).append(line[12:16].strip())
+    return out
+
+
+def _n_atoms(path):
+    return sum(1 for line in path.read_text(encoding="utf-8").splitlines()
+               if line.startswith(("ATOM", "HETATM")))
+
+
+def test_main_chain_contact_keeps_peptide_bonds_and_neutral_neighbors(tmp_path):
+    source = _write(tmp_path / "in.pdb", [("C1", BACKBONE_SITE)])
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(source)], "LIG", [str(output)])
+
+    residues = _residues(output)
+    assert set(residues) == {("MET", 1), ("ALA", 2), ("ASP", 3)}
+    assert {"N", "CA", "C", "O", "CB"} <= set(residues[("ALA", 2)])
+    assert {a for a in residues[("MET", 1)] if not a.startswith("H")} == {"CA", "C", "O"}
+    assert {a for a in residues[("ASP", 3)] if not a.startswith("H")} == {"N", "CA"}
+    assert result["charge_summary"]["total_charge"] == 0  # ASP 3 is a neutral main-chain fragment
+    assert result["uncapped_boundaries"] == []
+
+
+def test_first_sphere_side_chain_and_salt_bridge_partner(tmp_path):
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(source)], "LIG", [str(output)])
+
+    residues = _residues(output)
+    assert set(residues) == {("GLU", 12), ("LYS", 14)}
+    for key in residues:
+        assert not {"N", "CA", "C", "O"} & set(residues[key])
+    assert result["charge_summary"]["total_charge"] == 0
+    assert result["uncapped_boundaries"] == []
+
+
+def test_max_atoms_removes_second_sphere_first(tmp_path):
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    full = tmp_path / "full.pdb"
+    extract_api([str(source)], "LIG", [str(full)])
+    n_full = _n_atoms(full)
+
+    output = tmp_path / "model.pdb"
+    extract_api([str(source)], "LIG", [str(output)], max_atoms=n_full - 1)
+    assert set(_residues(output)) == {("GLU", 12)}
+    assert _n_atoms(output) <= n_full - 1
+
+    # The one-atom center alone fits max_atoms=1; a two-atom center does not.
+    extract_api([str(source)], "LIG", [str(tmp_path / "tiny.pdb")], max_atoms=1)
+    assert _n_atoms(tmp_path / "tiny.pdb") == 1
+    two = _write(tmp_path / "two.pdb", [("C1", GLU_SITE), ("C2", (40.0, 40.0, 40.0))])
+    with pytest.raises(ValueError, match="more than --max-atoms"):
+        extract_api([str(two)], "LIG", [str(tmp_path / "none.pdb")], max_atoms=1)
+
+
+def test_min_atoms_adds_residues_within_max_atoms(tmp_path):
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    output = tmp_path / "model.pdb"
+    extract_api([str(source)], "LIG", [str(output)], min_atoms=80, max_atoms=120)
+    assert 80 <= _n_atoms(output) <= 120
+    assert {("GLU", 12), ("LYS", 14)} < set(_residues(output))
+
+
+def test_waters_follow_the_polar_contact_rule(tmp_path):
+    # O1 and C1 of the center are far from the peptide; W301 is 3.0 Å from O1,
+    # W302 is 3.0 Å from C1 and 4.4 Å from O1.
+    ligand = [("O1", (40.0, 40.0, 40.0)), ("C1", (41.4, 40.0, 40.0))]
+    source = _write(tmp_path / "in.pdb", ligand, waters=[(40.0, 40.0, 37.0), (44.4, 40.0, 40.0)])
+    output = tmp_path / "model.pdb"
+    extract_api([str(source)], "LIG", [str(output)])
+    assert set(_residues(output)) == {("HOH", 301)}
+
+    extract_api([str(source)], "LIG", [str(tmp_path / "dry.pdb")], include_h2o=False)
+    assert set(_residues(tmp_path / "dry.pdb")) == set()
+
+
+def test_fit_atom_range_removes_by_tier_then_distance():
+    units = {
+        "first_polar_near": Unit(1, True, 2.0, "shell"),
+        "first_polar_far": Unit(1, True, 3.0, "shell"),
+        "first_nonpolar": Unit(1, False, 3.4, "shell"),
+        "second_polar": Unit(2, True, 6.0, "salt bridge"),
+        "second_nonpolar": Unit(2, False, 5.0, "nearest"),
+    }
+
+    def count(ids):
+        return 10 + 10 * len(ids)
+
+    kept, n_atoms, removed, added = fit_atom_range(units, [], count, max_atoms=25, min_atoms=0)
+    assert [fid for fid, _ in removed] == [
+        "second_nonpolar", "second_polar", "first_nonpolar", "first_polar_far",
+    ]
+    assert kept == {"first_polar_near"} and n_atoms == 20 and added == []
+
+
+def test_fit_atom_range_adds_in_order_and_skips_what_does_not_fit():
+    units = {"a": Unit(1, True, 2.0, "shell")}
+    fill = [("big", Unit(2, True, 3.0, "hydrogen bond")), ("b", Unit(2, True, 4.0, "hydrogen bond")),
+            ("c", Unit(2, False, 5.0, "nearest"))]
+    sizes = {"a": 10, "big": 100, "b": 10, "c": 10}
+
+    def count(ids):
+        return sum(sizes[i] for i in ids)
+
+    kept, n_atoms, removed, added = fit_atom_range(units, fill, count, max_atoms=50, min_atoms=25)
+    assert [fid for fid, _ in added] == ["b", "c"]
+    assert kept == {"a", "b", "c"} and n_atoms == 30 and removed == []
+
+
+@pytest.mark.parametrize(
+    "extra, message",
+    [
+        (["-r", "4.0"], "apply to --selection radius"),
+        (["--exclude-backbone"], "apply to --selection radius"),
+        (["--selection", "radius", "--max-atoms", "200"], "apply to --selection rule"),
+        (["--min-atoms", "400"], "larger than --max-atoms"),
+    ],
+)
+def test_cli_rejects_options_of_the_other_selection(tmp_path, extra, message):
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    result = CliRunner().invoke(cli, ["-i", str(source), "-c", "LIG", "-o", str(tmp_path / "m.pdb"), *extra])
+    assert result.exit_code == 2
+    assert message in result.output
+
+
+def test_two_structures_share_one_rule_selection(tmp_path):
+    sources = [_write(tmp_path / f"in{i}.pdb", [("C1", BACKBONE_SITE)]) for i in range(2)]
+    outputs = [tmp_path / f"model{i}.pdb" for i in range(2)]
+    result = extract_api([str(p) for p in sources], "LIG", [str(p) for p in outputs])
+
+    first, second = (_residues(p) for p in outputs)
+    assert first == second
+    assert set(first) == {("MET", 1), ("ALA", 2), ("ASP", 3)}
+    assert result["charge_summary"]["total_charge"] == 0
+
+
+def test_mmcif_input_gives_the_same_model(tmp_path):
+    import numpy as np
+
+    from pdb2pocket.structure_formats import (
+        CoordinateTemplate, read_pdb_atom_sites, write_mmcif_frames,
+    )
+
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    records, _ = read_pdb_atom_sites(source)
+    template = CoordinateTemplate(tuple(records), source, "pdb", "input")
+    xyz = np.array([[r.x, r.y, r.z] for r in records])
+    cif = tmp_path / "in.cif"
+    write_mmcif_frames([xyz], template, cif)
+
+    from_pdb, from_cif = tmp_path / "from_pdb.pdb", tmp_path / "from_cif.pdb"
+    a = extract_api([str(source)], "LIG", [str(from_pdb)])
+    b = extract_api([str(cif)], "LIG", [str(from_cif)])
+    assert _residues(from_pdb) == _residues(from_cif)
+    assert a["charge_summary"] == b["charge_summary"]
+
+
+def test_fill_candidates_keep_atoms_in_the_model(tmp_path):
+    from Bio import PDB
+
+    from pdb2pocket.residue_data import AMINO_ACIDS
+    from pdb2pocket.selection import BACKBONE_HEAVY, classify_residues
+
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    structure = PDB.PDBParser(QUIET=True).get_structure("s", str(source))
+    center = [r for r in structure.get_residues() if r.get_resname() == "LIG"]
+    units, _bb, fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
+
+    assert fill
+    for fid, unit in fill:
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        side = [a for a in res if a.get_name() not in BACKBONE_HEAVY and a.element != "H"]
+        assert side, f"{res.get_resname()} {fid[3][1]} has no atom left without its main chain"
+        if unit.reason == "hydrogen bond":
+            assert any(a.element in ("N", "O") for a in side)

@@ -1,0 +1,311 @@
+"""
+Rule-based residue selection with an atom-count range (``--selection rule``).
+
+The first coordination sphere is every residue with a heavy atom within 3.5 Å
+of a center heavy atom plus every water whose O is within 3.2 Å of a center
+N/O; the second sphere adds salt-bridge partners of the selected charged
+residues and the residues that coordinate selected metal ions. Only the main
+chain that touches the centers is kept. The model is then fitted to
+``min_atoms``–``max_atoms`` (all output atoms, cap hydrogens included).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Mapping, Sequence, Set, Tuple
+
+import numpy as np
+from Bio import PDB
+from Bio.PDB import NeighborSearch
+
+from pdb2pocket.residue_data import AMINO_ACIDS, ION, WATER_RES
+from pdb2pocket.structure_formats import standard_resname
+
+SHELL_CUTOFF = 3.5          # Å, residue heavy atom to center heavy atom
+WATER_CUTOFF = 3.2          # Å, water O to center N/O
+HBOND_CUTOFF = 3.2          # Å, N/O/S to N/O
+SALT_BRIDGE_CUTOFF = 4.0    # Å, charged N/O to charged N/O of opposite sign
+METAL_COORD_CUTOFF = 2.8    # Å, N/O/S to a metal ion
+
+ANIONIC_ATOMS: Dict[str, Set[str]] = {
+    "ASP": {"OD1", "OD2"},
+    "GLU": {"OE1", "OE2"},
+}
+CATIONIC_ATOMS: Dict[str, Set[str]] = {
+    "LYS": {"NZ"},
+    "ARG": {"NE", "NH1", "NH2"},
+    "HIS": {"ND1", "NE2"},
+    "HID": {"ND1", "NE2"},
+    "HIE": {"ND1", "NE2"},
+    "HIP": {"ND1", "NE2"},
+}
+BACKBONE_HEAVY = {"N", "CA", "C", "O", "OXT"}
+_NOT_METAL = {"NH4", "H3O+", "H3O", "HE+", "HZ+"}
+
+# Removal order when the model is too large: lowest tier first.
+TIER_NAMES = {
+    0: "second sphere, nonpolar",
+    1: "second sphere, polar",
+    2: "first sphere, nonpolar",
+    3: "first sphere, polar",
+}
+
+
+@dataclass
+class Unit:
+    """A residue or water that the rules can add or remove."""
+
+    sphere: int          # 1 = first coordination sphere, 2 = second
+    polar: bool          # polar contact with its partner (see module docstring)
+    distance: float      # shortest heavy-atom distance to the centers (Å)
+    reason: str
+
+    @property
+    def tier(self) -> int:
+        return (0 if self.sphere == 2 else 2) + (1 if self.polar else 0)
+
+
+def _element(atom: PDB.Atom.Atom) -> str:
+    element = str(atom.element or "").strip().upper()
+    return "H" if element == "D" else element
+
+
+def _heavy(atoms: Iterable[PDB.Atom.Atom]) -> List[PDB.Atom.Atom]:
+    return [a for a in atoms if _element(a) != "H"]
+
+
+def _polar(atoms: Iterable[PDB.Atom.Atom], elements: Sequence[str] = ("N", "O")) -> List[PDB.Atom.Atom]:
+    return [a for a in atoms if _element(a) in elements]
+
+
+def _charged_atoms(res: PDB.Residue.Residue) -> Tuple[int, List[PDB.Atom.Atom]]:
+    """Return (sign, atoms) of the charged group of ASP/GLU/LYS/ARG/HIS, or (0, [])."""
+    name = standard_resname(res)
+    if name in ANIONIC_ATOMS:
+        return -1, [a for a in res if a.get_name() in ANIONIC_ATOMS[name]]
+    if name in CATIONIC_ATOMS:
+        return 1, [a for a in res if a.get_name() in CATIONIC_ATOMS[name]]
+    return 0, []
+
+
+def _is_metal(res: PDB.Residue.Residue) -> bool:
+    name = standard_resname(res)
+    return name in ION and ION[name] > 0 and name not in _NOT_METAL
+
+
+def _min_distance(atoms: Sequence[PDB.Atom.Atom], ref_xyz: np.ndarray) -> float:
+    if not atoms or ref_xyz.size == 0:
+        return float("inf")
+    xyz = np.array([a.get_coord() for a in atoms], dtype=float)
+    diff = xyz[:, None, :] - ref_xyz[None, :, :]
+    return float(np.sqrt((diff * diff).sum(axis=2)).min())
+
+
+def _within(ns: NeighborSearch, atoms: Iterable[PDB.Atom.Atom], cutoff: float) -> List[PDB.Atom.Atom]:
+    found: Dict[int, PDB.Atom.Atom] = {}
+    for atom in atoms:
+        for other in ns.search(atom.get_coord(), cutoff):
+            found[id(other)] = other
+    return list(found.values())
+
+
+def classify_residues(
+    structure: PDB.Structure.Structure,
+    center_residues: Sequence[PDB.Residue.Residue],
+    include_h2o: bool,
+    *,
+    amino_acids: Mapping[str, int] = AMINO_ACIDS,
+) -> Tuple[Dict[Tuple, Unit], Set[Tuple], List[Tuple[Tuple, Unit]]]:
+    """
+    Apply the rules to one structure.
+
+    Returns
+    -------
+    units : dict full-id -> Unit
+        First- and second-sphere residues and waters chosen by the rules.
+    backbone_contact_ids : set of full-ids
+        Amino acids in ``units`` with a main-chain heavy atom within 3.5 Å of a center heavy atom.
+    fill_candidates : list of (full-id, Unit)
+        Residues and waters to add, in order, when the model is below ``min_atoms``:
+        hydrogen-bond partners of the selection first, then the residues nearest to the centers.
+    """
+    center_ids = {r.get_full_id() for r in center_residues}
+    center_atoms = [a for r in center_residues for a in r]
+    center_heavy = _heavy(center_atoms)
+    center_np = _polar(center_atoms)
+    center_xyz = np.array([a.get_coord() for a in center_heavy], dtype=float).reshape(-1, 3)
+
+    all_atoms = list(structure.get_atoms())
+    ns = NeighborSearch(all_atoms)
+
+    def is_water(res) -> bool:
+        return standard_resname(res) in WATER_RES
+
+    def distance(res) -> float:
+        return _min_distance(_heavy(res), center_xyz)
+
+    def contacts(res, partner_np: Sequence[PDB.Atom.Atom], partner_heavy: Sequence[PDB.Atom.Atom],
+                 partner_metals: Sequence[PDB.Atom.Atom]) -> bool:
+        """Polar contact: N/O/S within 3.2 Å of a partner N/O, a charged group within
+        4.0 Å of a partner heavy atom, or an N/O/S within 2.8 Å of a partner metal."""
+        nos = _polar(res, ("N", "O", "S"))
+        if partner_np:
+            if _within(NeighborSearch(list(partner_np)), nos, HBOND_CUTOFF):
+                return True
+        sign, charged = _charged_atoms(res)
+        if sign and partner_heavy:
+            if _within(NeighborSearch(list(partner_heavy)), charged, SALT_BRIDGE_CUTOFF):
+                return True
+        if partner_metals:
+            ns_m = NeighborSearch(list(partner_metals))
+            if _within(ns_m, nos, METAL_COORD_CUTOFF):
+                return True
+        return False
+
+    units: Dict[Tuple, Unit] = {}
+    backbone_contact_ids: Set[Tuple] = set()
+
+    # First sphere: heavy-atom shell (waters excluded here).
+    for atom in _within(ns, center_heavy, SHELL_CUTOFF):
+        if _element(atom) == "H":
+            continue
+        res = atom.get_parent()
+        fid = res.get_full_id()
+        if fid in center_ids or is_water(res):
+            continue
+        if fid not in units:
+            units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell")
+        if standard_resname(res) in amino_acids and atom.get_name() in BACKBONE_HEAVY:
+            backbone_contact_ids.add(fid)
+
+    # First sphere: waters whose O is within 3.2 Å of a center N/O.
+    if include_h2o:
+        for atom in _within(ns, center_np, WATER_CUTOFF):
+            res = atom.get_parent()
+            fid = res.get_full_id()
+            if is_water(res) and _element(atom) == "O" and fid not in center_ids:
+                units[fid] = Unit(sphere=1, polar=True, distance=distance(res), reason="water")
+
+    center_metals = [a for r in center_residues if _is_metal(r) for a in r]
+    for fid, unit in units.items():
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if _is_metal(res) or is_water(res) or contacts(res, center_np, center_heavy, center_metals):
+            unit.polar = True
+
+    # Second sphere: salt-bridge partners of selected charged residues.
+    for fid in list(units):
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        sign, charged = _charged_atoms(res)
+        if not sign:
+            continue
+        for atom in _within(ns, charged, SALT_BRIDGE_CUTOFF):
+            other = atom.get_parent()
+            ofid = other.get_full_id()
+            if ofid in center_ids or ofid in units:
+                continue
+            osign, ocharged = _charged_atoms(other)
+            if osign == -sign and any(atom is a for a in ocharged):
+                units[ofid] = Unit(sphere=2, polar=True, distance=distance(other), reason="salt bridge")
+
+    # Second sphere: residues and waters that coordinate a selected metal ion.
+    metals = list(center_metals)
+    for fid in list(units):
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if _is_metal(res):
+            metals.extend(res)
+    for atom in _within(ns, metals, METAL_COORD_CUTOFF):
+        if _element(atom) not in ("N", "O", "S"):
+            continue
+        res = atom.get_parent()
+        fid = res.get_full_id()
+        if fid in center_ids or (is_water(res) and not include_h2o):
+            continue
+        if fid in units:
+            units[fid].polar = True
+        else:
+            units[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="metal coordination")
+
+    def kept_main_chain(res, atom, main_chain_kept: bool) -> bool:
+        """False for a main-chain atom that the model drops."""
+        return (main_chain_kept or standard_resname(res) not in amino_acids
+                or atom.get_name() not in BACKBONE_HEAVY)
+
+    # Candidates for --min-atoms: hydrogen-bond partners first, then the nearest residues.
+    # Only atoms that stay in the model count: side-chain N/O, waters, and the main
+    # chain of residues whose main chain touches the centers.
+    selected_np = list(center_np)
+    for fid in units:
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        selected_np.extend(a for a in _polar(res) if kept_main_chain(res, a, fid in backbone_contact_ids))
+    hbond: Dict[Tuple, Unit] = {}
+    for atom in _within(ns, selected_np, HBOND_CUTOFF):
+        if _element(atom) not in ("N", "O"):
+            continue
+        res = atom.get_parent()
+        if not kept_main_chain(res, atom, False):
+            continue
+        fid = res.get_full_id()
+        if fid in center_ids or fid in units or fid in hbond:
+            continue
+        if is_water(res) and not include_h2o:
+            continue
+        hbond[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="hydrogen bond")
+    nearest: Dict[Tuple, Unit] = {}
+    for res in structure.get_residues():
+        fid = res.get_full_id()
+        if fid in center_ids or fid in units or fid in hbond or is_water(res):
+            continue
+        if fid[1] != center_residues[0].get_full_id()[1]:
+            continue
+        if not any(kept_main_chain(res, a, False) for a in _heavy(res)):
+            continue  # GLY: nothing left once the main chain is dropped
+        nearest[fid] = Unit(sphere=2, polar=False, distance=distance(res), reason="nearest")
+    fill = sorted(hbond.items(), key=lambda kv: (kv[1].distance, kv[0]))
+    fill += sorted(nearest.items(), key=lambda kv: (kv[1].distance, kv[0]))
+    return units, backbone_contact_ids, fill
+
+
+def fit_atom_range(
+    units: Mapping[Tuple, Unit],
+    fill_candidates: Sequence[Tuple[Tuple, Unit]],
+    count_atoms: Callable[[Set[Tuple]], int],
+    max_atoms: int,
+    min_atoms: int,
+) -> Tuple[Set[Tuple], int, List[Tuple[Tuple, Unit]], List[Tuple[Tuple, Unit]]]:
+    """
+    Fit the selection to the atom range.
+
+    ``count_atoms(unit_ids)`` returns the number of output atoms (cap hydrogens
+    included) of the model built from the centers, the forced residues and
+    ``unit_ids``. Above ``max_atoms``, units are removed by tier
+    (second sphere nonpolar → second sphere polar → first sphere nonpolar →
+    first sphere polar), the farthest from the centers first. Below
+    ``min_atoms``, ``fill_candidates`` are added in order while the model stays
+    within ``max_atoms``.
+
+    Returns (unit_ids, n_atoms, removed, added).
+    """
+    current: Set[Tuple] = set(units)
+    n_atoms = count_atoms(current)
+    removed: List[Tuple[Tuple, Unit]] = []
+    added: List[Tuple[Tuple, Unit]] = []
+
+    if n_atoms > max_atoms:
+        order = sorted(units.items(), key=lambda kv: (kv[1].tier, -kv[1].distance, kv[0]))
+        for fid, unit in order:
+            current.discard(fid)
+            removed.append((fid, unit))
+            n_atoms = count_atoms(current)
+            if n_atoms <= max_atoms:
+                break
+    elif n_atoms < min_atoms:
+        for fid, unit in fill_candidates:
+            trial = current | {fid}
+            n_trial = count_atoms(trial)
+            if n_trial > max_atoms:
+                continue
+            current, n_atoms = trial, n_trial
+            added.append((fid, unit))
+            if n_atoms >= min_atoms:
+                break
+    return current, n_atoms, removed, added

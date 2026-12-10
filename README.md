@@ -1,296 +1,99 @@
 # pdb2pocket
-## Automated binding‑pocket (active site) extractor for QM/MM and Cluster model for protein–substrate complexes.
+
+pdb2pocket cuts an active-site model out of a protein–substrate complex in PDB or mmCIF format, for use as the QM or ML region of a cluster-model, QM/MM or ML/MM calculation. It chooses residues by contact rules within an atom budget (300 atoms by default), trims each residue to the atoms that take part, caps the cut bonds with hydrogens and reports the charge of the model.
+
 ![overview](https://github.com/user-attachments/assets/d539741a-fc74-4639-8cde-121349025d52)
-
-It selects residues around a given substrate, applies **biochemically aware truncation** (side‑chain or backbone removal with special handling for **PRO** and **Cys–Cys disulfides**), and can **add link hydrogens** for severed bonds. Designed for **QM/MM**, **ML/MM**, and **Cluster model** generation.
-
----
-
-## Features
-
-- **Radius‑based residue inclusion** around a substrate (atom‑wise within `--radius` Å).
-- Optional **hetero‑atom–to–hetero‑atom** proximity rule (`--radius_het2het`) to capture likely electrostatics/H‑bond partners while ignoring C/H contacts.
-- **Biochemically sensible truncation**:
-  - Isolated residues → pure **side‑chain** (remove N/CA/C/O and their H\*).
-  - Continuous peptide stretches keep **internal backbone**, remove **terminal caps** only.
-  - Global `--exclude_backbone` option to delete the main chain for all **non‑substrate** amino acids (with PRO/HYP safeguards).
-- **Proline safeguards**:
-  - If a selected **PRO** is not N‑terminal, the **immediately preceding amino acid** is auto‑included.
-  - For that neighbor, **CA is always kept**; with backbone exclusion on, **C and O/OXT** are kept to preserve the peptide bond into **PRO–N**.
-- **Disulfide bridges**: if any selected **CYS/CYX** has an **SG** within ≤ **2.5 Å** of another, the **partner Cys** is auto‑included.
-- **Water handling**: include waters by default; `--include_H2O false` to drop.
-- **Link hydrogens** (`--add_linkH`): carbon‑only link‑H placed along cut‑bond directions at **1.09 Å** (C–H), appended as a contiguous `HETATM` block after a **TER**.  
-  *Multi‑structure:* link‑H **targets & ordering** are enforced to be identical across models (coordinates remain model‑specific).
-- **Charge summary logging**: computes and logs total **protein**, **ligand/unknown**, and **ion** charges for the pocket; supports `--ligand_charge` to assign a net charge to unknown residues.
 
 ## Quick start
 
 ```bash
-# 1) Install (from GitHub)
 pip install git+https://github.com/t-0hmura/pdb2pocket.git
-
-# 2) Extract an active site around the substrate (PDB file)
-pdb2pocket -i complex.pdb -c substrate.pdb -o pocket.pdb \
-           -r 6.0 --radius_het2het 6.0 \
-           --include_H2O true --exclude_backbone true --add_linkH true
+pdb2pocket -i complex.pdb -c 'SAM,GPP,MG' -l 'SAM:1,GPP:-3' -o model.pdb
 ```
 
-## Installation
+`-c` names the centers: the substrate, cofactors, metal ions and any residue that must be in the model. `-l` gives the charges of residues that are neither amino acids nor ions. The run writes `model.pdb` and prints the residues it kept and removed, the number of atoms and the total charge.
 
-```bash
-pip install git+https://github.com/t-0hmura/pdb2pocket.git
-```
-This installs the `pdb2pocket` CLI entry point.
+pdb2pocket needs Python 3.11 or later; `pip` also installs NumPy, Biopython and Click.
 
-## Requirements
+## How residues are chosen
 
-- Python **≥ 3.10**
-- **Biopython ≥ 1.80**
-- **NumPy**
+### `--selection rule` (default)
 
-`pip install` will resolve these automatically from the package metadata.
+1. The first sphere holds the residues with a heavy atom within 3.5 Å of a heavy atom of a center, and the waters whose O is within 3.2 Å of an N or O of a center.
+2. The second sphere adds the residues that form a salt bridge (charged groups within 4.0 Å) with a selected Asp, Glu, Lys, Arg or His, and residues and waters that coordinate a selected metal ion (N, O or S within 2.8 Å).
+3. A first-sphere residue is polar when it has an N, O or S within 3.2 Å of an N or O of a center, a charged group within 4.0 Å of a center, or an N, O or S coordinating a metal center. Waters, metal ions and second-sphere residues are polar.
+4. Only residues whose main-chain heavy atoms are within 3.5 Å of a center keep their main chain, together with the peptide bonds to both neighbors (the N-side neighbor keeps CA, C and O, the C-side neighbor keeps N, H and CA). A neighbor added only for its peptide bond has no side chain and counts as neutral. Amino-acid centers keep the main chain only between centers joined by peptide bonds. All other amino acids keep the side chain from CB on; PRO and HYP keep their ring.
+5. The model, cap hydrogens included, has at most `--max-atoms` atoms. Above that, residues are removed in this order: second-sphere nonpolar, second-sphere polar, first-sphere nonpolar, first-sphere polar; within each group the residue farthest from the centers goes first. The centers and `--selected-resn` are never removed, and the run stops with an error when they alone exceed `--max-atoms`.
+6. With `--min-atoms`, residues are added until the model reaches that size without exceeding `--max-atoms`: first residues and waters hydrogen-bonded to the selection (a side-chain or water N or O within 3.2 Å of a kept N or O), nearest to the centers first, then the residues nearest to the centers.
 
-## CLI usage
+The log lists every residue removed or added, with its group and its distance from the centers.
 
-```
-Usage:
-    # Single structure
-    pdb2pocket -i complex.pdb -c substrate.pdb [-o pocket.pdb] \
-               [-r 2.6] [--radius_het2het 2.6] \
-               [--include_H2O true|false] [--exclude_backbone true|false] \
-               [--add_linkH true|false] [--selected_resn '123,124'] \
-               [--ligand_charge Q_OR_MAP] [-v]
+### `--selection radius`
 
-    # -c also accepts residue‑ID lists (insertion codes allowed)
-    pdb2pocket -i complex.pdb -c '123,124'
-    pdb2pocket -i complex.pdb -c 'A:123,B:456'
-    # e.g., '123A' or 'A:123A' for insertion codes
-    # Residue-name list (selects all matches, with a warning)
-    pdb2pocket -i complex.pdb -c 'GPP,SAM'
+Residues with any atom within `-r` (default 2.6 Å) of a center atom are selected; `--radius-het2het` adds residues with an atom other than C or H within that distance of a center atom other than C or H. Selected residues joined by peptide bonds keep the main chain between them and are cut at CA at both ends; a residue without a selected neighbor keeps its side chain from CB on. `--exclude-backbone` removes the main chain of every amino acid except between centers joined by peptide bonds. This is the selection of `pdb2reaction extract` 0.10.0, and it writes the same files. `-r`, `--radius-het2het` and `--exclude-backbone` are rejected with `--selection rule`, and `--max-atoms` and `--min-atoms` with `--selection radius`.
 
-    # Multiple structures → single multi‑MODEL output
-    pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
-               -o pocket_multi.pdb [other options...] [--ligand_charge Q_OR_MAP]
+### In both selections
 
-    # Multiple structures → per‑structure single‑model outputs
-    pdb2pocket -i complex1.pdb complex2.pdb [complex3.pdb ...] -c substrate_spec \
-               -o out1.pdb out2.pdb [out3.pdb ...] [other options...] [--ligand_charge Q_OR_MAP]
+- A selected CYS whose SG is within 2.5 Å of another SG brings its partner.
+- A selected PRO or HYP brings the residue before it, which keeps CA, C and O for the peptide bond into the ring N.
+- Each carbon whose bonded partner was removed gets a hydrogen at 1.09 Å along the cut bond. The caps follow a `TER` line as `HETATM` records with atom name `HL`, residue name `LKH` and chain `L`. `--no-add-linkh` leaves them out.
+- Waters (`HOH`, `WAT`, `H2O`, `DOD`, `TIP`, `TIP3`, `SOL`) are selected unless `--no-include-h2o` is given.
 
-**Note:** Hyphenated flag aliases such as `--radius-het2het`, `--include-H2O`, and `--add-linkH` are accepted.
-```
+## Centers
 
-**Arguments**
+`-c` accepts:
 
-| Flag | Name | Type | Default | Description |
-|---|---|---|---|---|
-| `-i`, `--input` | `complex_pdb` | path(s) | **required** | Protein–substrate **complex** PDB(s). If multiple are given, they must have identical atom counts and ordering. |
-| `-c`, `--center` | `substrate_spec` | path or string | **required** | Either a **PDB path** containing exactly the substrate residue(s), or a comma/space‑separated list of residue IDs (see [Substrate specification](#substrate-specification)). |
-| `-o`, `--output` | `output_pdb` | path(s) | `pocket.pdb` | Provide **one** path to write a **multi‑MODEL** PDB; or provide **N** paths where **N == number of inputs** to write **N single‑model PDBs** (one per input, in order). |
+- a PDB or mmCIF file that contains only the center residues, with the coordinates of the complex (matched to 0.001 Å);
+- residue IDs: `'123'`, `'123A'`, `'A:123'`, `'A:123A'` (without a chain, every chain matches);
+- residue names: `'GPP,SAM'` (every match);
+- residue names in one chain: `'A:SAM'`, or one residue: `'A:SAM:123'`.
 
-**Options**
+`--selected-resn` takes the same IDs and names and adds those residues to the model without selecting around them.
 
-| Flag | Type | Default | Effect |
-|---|---:|---:|---|
-| `-r`, `--radius` | float (Å) | `2.6` | Include any residue with **any atom** within this cutoff from a substrate atom. |
-| `--radius_het2het` | float (Å) | `0` (off; independent of `--radius`) | Additional inclusion based on **substrate–protein hetero‑atom** proximity (non‑C/H on both sides). |
-| `--include_H2O` | bool | `true` | Include explicit waters (`HOH`, `WAT`, `TIP3`, `SOL`). |
-| `--exclude_backbone` | bool | `true` | Delete main‑chain atoms (N, H\*, CA, HA\*, C, O) from every **non‑substrate** amino‑acid. **PRO/HYP** keep N, CA, HA, H\*. |
-| `--add_linkH` | bool | `true` | Add **carbon‑only** link hydrogens at 1.09 Å for cut bonds; if any are added, insert a `TER` and then a contiguous `HL`/`LKH` HETATM block. |
-| `--selected_resn` | string | *(none)* | Comma/space‑separated residue IDs to **force‑include** (chain/insertion allowed, e.g., `'123,124'`, `'A:123,B:456'`, `'123A'`, `'A:123A'`). In multi‑structure mode, these are **OR‑unified** across models. |
-| `--ligand_charge` | number or map | *(none)* | Either a **total** charge for unknown residues (preferring unknown substrate), or a per‑resname mapping like `GPP:-3,SAM:1`. (Affects the **charge summary**; does not modify the structure.) |
-| `-v`, `--verbose` | flag | off | INFO‑level logging (default WARNING). |
+## Inputs and outputs
 
-## Substrate specification
+- Inputs can be PDB or mmCIF (`.cif`, `.mmcif`). For mmCIF input, and for PDB input whose residue or atom numbers overflow the PDB columns, a `.cif` file with the original chain and residue IDs is written next to each output PDB.
+- Several inputs (for example frames of one trajectory, or a reactant and a product) must have the same atoms in the same order, and they share one selection. With `--selection rule`, the rules are applied to every input, the results are merged, and the atom budget is checked on the first input. One `-o` path writes a multi-model PDB; one path per input writes one file each.
+- `--out-json` writes `result.json` next to the first output.
 
-You can provide the substrate **either** as (1) a **PDB file**, (2) a **residue‑ID list**, or (3) a **residue‑name list**.
+## Charge
 
-1) **PDB path mode** (`-c substrate.pdb`)
+Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions their formal charge, and every other residue 0 unless `-l` sets it. `-l -2` spreads a total charge over the residues that are neither amino acids nor ions (over the centers among them when there are any); `-l 'GPP:-3,SAM:1'` sets each residue name. `--modified-residue 'SEP:-2,HD1'` treats the named residues as amino acids, with the given charge or 0. The charge is summed on the first input.
 
-- The file must contain **only** the substrate residue(s) with **exact atom coordinates** as in the complex (tolerance ± **1e‑3 Å**).
-- Coordinates are matched atom‑wise; this is robust if you cut the substrate directly out of the same `complex.pdb` you pass with `-i`.
-- If a residue fails to match, you will see:  
-  `Exact match not found for substrate residue <...>`
+## Options
 
-2) **Residue‑ID list mode** (`-c 'A:123, B:456A, 789'`)
+| Option | Default | Meaning |
+|---|---|---|
+| `-i`, `--input` | required | Complex PDB or mmCIF file(s) |
+| `-c`, `--center` | required | Centers (see [Centers](#centers)) |
+| `-o`, `--output` | `model.pdb` | Output PDB path(s) |
+| `--selection` | `rule` | `rule` or `radius` |
+| `--max-atoms` | `300` | Largest model, cap hydrogens included (`rule`) |
+| `--min-atoms` | `0` | Smallest model (`rule`) |
+| `-r`, `--radius` | `2.6` | Cutoff in Å around center atoms (`radius`) |
+| `--radius-het2het` | `0` (off) | Cutoff in Å between atoms other than C and H (`radius`) |
+| `--exclude-backbone` | off | Remove the main chain of amino acids (`radius`) |
+| `--include-h2o` / `--no-include-h2o` | include | Waters |
+| `--add-linkh` / `--no-add-linkh` | add | Cap hydrogens |
+| `--selected-resn` | none | Residues to add without selecting around them |
+| `--modified-residue` | none | Residue names to treat as amino acids, with charges |
+| `-l`, `--ligand-charge` | none | Total charge or per-name charges of the other residues |
+| `--out-json` | off | Write `result.json` |
+| `-v`, `--verbose` | `2` | Console output, 0 (silent) to 3 (everything) |
 
-- Accepts comma and/or space separation.
-- **Format:** `123` | `123A` | `A:123` | `A:123A` (insertion codes allowed).
-- If the **chain** is omitted, the residue number is matched **across all chains**.
-- If the **insertion code** is omitted, any insertion code for that number is accepted.
-- When a pattern matches **multiple residues** (e.g., same resseq in multiple chains), **all** are treated as substrate centers.
-
-3) **Residue‑name list mode** (`-c 'GPP,SAM'`)
-
-- Accepts comma and/or space separation.
-- All residues whose `resname` matches any listed token are treated as substrate centers.
-- If a name matches multiple residues, a warning is logged and **all** matches are used.
-
-## Selection & truncation rules (algorithm)
-
-### Residue inclusion
-- **Atom‑centric radius**: Any residue with **any atom** within `--radius` Å of **any substrate atom** is included.
-- **Hetero‑to‑hetero radius**: Apply `--radius_het2het` to **substrate hetero atoms** (non‑C/H) against **protein hetero atoms** (non‑C/H) only. This is **independent** of `--radius` and helps include functional partners even when the overall atom cloud is farther away.
-- **Waters**: `--include_H2O true` (default) includes crystallographic/explicit waters. Set to `false` to exclude.
-- **Backbone‑contact context (when `--exclude_backbone false`)**: if a selected residue’s **backbone atom** (N, H\*, CA, HA\*, C, O, OXT) contacts the substrate within either cutoff, include its **peptide‑adjacent** N‑side and C‑side neighbors (C–N ≤ 1.9 Å). If a true terminus, keep the respective cap atoms (N/H\* or C/O/OXT).
-
-### Disulfide augmentation
-- For any selected **CYS/CYX** with **SG–SG ≤ 2.5 Å**, the **partner cysteine** is auto‑included to preserve disulfide chemistry.
-
-### Proline adjacency (N‑side neighbor inclusion)
-- If a selected **PRO** is not N‑terminal, the **immediately preceding amino acid** is auto‑included (non‑amino records are skipped).
-- For that neighbor:
-  - **CA is always kept** (independent of `--exclude_backbone`).
-  - When `--exclude_backbone true`, **C** and **O/OXT** are also kept to **preserve the peptide bond** into PRO–N.
-
-### Truncation strategy
-- **Isolated residues** (no neighboring selected residues in the same chain): trim to **pure side‑chain**. Delete backbone atoms `{N, CA, C, O, OXT, H/H1‑3, HN, HA/HA2/HA3}`.  
-  **Exception:** **PRO/HYP** keep `N`, `CA`, `HA`, `H*` to preserve the ring.
-- **Continuous peptide stretches** keep their **internal backbone**; only **terminal caps** are removed (N‑cap: `N`/`H*`; C‑cap: `C`/`O`/`OXT`).  
-  With `--exclude_backbone true` (default), remove main‑chain atoms for all **non‑substrate** amino acids, except the **PRO/HYP** retention and the **PRO‑adjacency preservation** above.
-
-### Link‑H placement for cut bonds (`--add_linkH`)
-- Carbon‑only link hydrogens are placed along the **cut bond direction** at **1.09 Å**:
-  - Normal residues: check cuts **CB→CA**, **CA→N**, **CA→C**.
-  - **PRO/HYP**: **CA→C** only.
-- A link‑H is created **only if** the **parent atom is Carbon** and is **present** in the output while the partner is **removed** by truncation.
-- If any link‑H are added, they are appended **after a TER** as a contiguous `HETATM` block with atom name **`HL`** and residue name **`LKH`**.
-
-## Multi‑structure mode
-
-- Accept **multiple input PDBs** (they must have **identical atom counts and ordering**). Residue selection is performed per structure, then the **union** of selected residues is applied to all models.
-- Disulfides, PRO‑adjacency, and (when enabled) backbone‑contact neighbor augmentation are also **OR‑unified** so that the **pocket topology** is consistent across the ensemble.
-- **Outputs**:
-  - Provide **one** output path → a **single multi‑MODEL PDB** is written (one MODEL per input).
-  - Provide **N** output paths where **N == number of inputs** → **N single‑model PDBs** are written, one per input (in the corresponding order).
-- **Link‑H across models:** link‑H **targets and ordering** are enforced to be **identical across models**; coordinates are model‑specific.
-
-## Output format
-
-- The pocket is written as a standard **PDB** file.
-- If `--add_linkH true` and any link‑H were created:
-  1. The main structure is written (without trailing `END`),
-  2. A single `TER` line is inserted,
-  3. A contiguous `HETATM` block is appended for **HL/LKH** atoms,
-  4. A terminal `END` line is written.
-- Link‑H **serials** continue from the maximum serial in the main block. Each `HL` is put in chain `L`, one pseudo‑residue per H (resseq `1..N`).
-
-## Charge summary & `--ligand_charge`
-
-- The tool computes a concise **charge summary** for the pocket on the **first input structure** (in multi‑structure runs) and logs:
-  - Net **protein** charge (amino‑acids),
-  - Net **ligand/unknown** charge (non‑amino, non‑ion residues) determined by `--ligand_charge Q`,
-  - Per‑ion charges and **net ion** charge,
-  - **Total** pocket charge.
+`pdb2pocket --help-advanced` shows every option.
 
 ## Python API
 
-Programmatic access is available via a convenience wrapper that builds the argument namespace for you.
-
 ```python
-from pdb2pocket import pdb2pocket_api
+from pdb2pocket import extract_api
 
-result = pdb2pocket_api(
-    complex_pdb=['complex.pdb'],          # one or more PDBs
-    center='A:123, A:124',                # or a substrate PDB path
-    output=['pocket.pdb'],                # one path -> multi-MODEL if multiple inputs
-    radius=2.6,
-    radius_het2het=0.0,
-    include_H2O=True,
-    exclude_backbone=True,
-    add_linkH=True,
-    selected_resn='',
-    ligand_charge=None,
-    verbose=False,
-)
-print(result.keys())  # -> dict with 'outputs', 'counts', 'charge_summary'
+result = extract_api(["complex.pdb"], "SAM,GPP,MG", ["model.pdb"],
+                     ligand_charge="SAM:1,GPP:-3", max_atoms=300)
+print(result["charge_summary"]["total_charge"])
 ```
 
-The lower‑level entry point `pdb2pocket(args: argparse.Namespace | None = None, api=False)` is also available. When `api=True`, both functions return:
-
-```python
-{
-  "outputs": [".../pocket.pdb", ...],
-  "counts": [{"raw_atoms": int, "kept_atoms": int}, ...],  # per model
-  "charge_summary": {
-      "total_charge": float,
-      "protein_charge": float,
-      "ligand_total_charge": float,
-      "ion_total_charge": float,
-      "ion_charges": [(str_tag, float), ...]
-  }
-}
-```
-
-## Examples
-
-**Minimal (residue IDs):**
-```bash
-pdb2pocket -i complex.pdb -c '123'
-```
-
-**Using a substrate PDB file (exact atom coordinates):**
-```bash
-pdb2pocket -i complex.pdb -c substrate_only.pdb
-```
-
-**Larger pocket:**
-```bash
-pdb2pocket -i complex.pdb -c '450' -r 10.0
-```
-
-**Larger pocket with electrostatic partners (keep waters, add link‑H):**
-```bash
-pdb2pocket -i complex.pdb -c 'B:450' -o pocket_6A.pdb \
-           -r 6.0 --radius_het2het 6.0 \
-           --include_H2O true --add_linkH true
-```
-
-**Backbone‑free side‑chain model (except PRO/HYP safeguards):**
-```bash
-pdb2pocket -i complex.pdb -c '123' -o pocket_sidechain_only.pdb \
-           --exclude_backbone true --add_linkH true
-```
-
-**Exclude waters entirely:**
-```bash
-pdb2pocket -i complex.pdb -c 'A:123A' --include_H2O false
-```
-
-**Multi‑structure → multi‑MODEL output:**
-```bash
-pdb2pocket -i complex1.pdb complex2.pdb -c 'A:123' -o pocket_multi.pdb \
-           -r 4.0 --radius_het2het 3.0 --include_H2O true
-```
-
-**Multi‑structure → per‑structure outputs:**
-```bash
-pdb2pocket -i complex1.pdb complex2.pdb complex3.pdb -c substrate.pdb \
-           -o pocket1.pdb pocket2.pdb pocket3.pdb --add_linkH true
-```
-
-**Assign a total charge to unknown residues (affects only the charge summary):**
-```bash
-pdb2pocket -i complex.pdb -c 'A:450' --ligand_charge -1
-```
-
-## Tips & troubleshooting
-
-- **“Exact match not found …”**  
-  When using `-c substrate.pdb`, the coordinates must match the complex **exactly (±1e‑3 Å)**. Make sure the substrate is cut **from the same complex** you pass as `-i`. Otherwise, prefer the **residue‑ID mode**.
-- **Multiple matches in residue‑ID mode**  
-  If you omit the chain (e.g. `-c '123'`) and multiple chains have residue 123, **all** such residues become centers. Specify `A:123` to target a single chain.
-- **AltLocs / occupancies**  
-  The current implementation does not resolve alternate locations; Biopython will parse them as separate atom states. If your structure has extensive altlocs, pre‑clean to a single state (e.g. highest occupancy) before running.
-- **Insertion codes**  
-  Use `123A` or `A:123A` as needed. Continuous‑segment detection for truncation uses **integer residue numbers**; the presence of insertion codes does not fragment segments with the same integer index.
-- **Non‑standard residue names**  
-  Amino‑acid detection uses an extended set (see code `AMINO_ACIDS`). If your modified residue isn’t recognized, it will be treated as a **hetero**. Add the name in code if you need amino‑acid behavior.
-- **Disulfide distance**  
-  The disulfide partner search uses **SG–SG ≤ 2.5 Å**. Adjust in code (`DISULFIDE_CUTOFF`) if your dataset uses different conventions.
-- **Coordinate chemistry sanity**  
-  Link‑H are added **only from carbon parents**. If you disable link‑H, ensure your downstream QM/MM setup uses appropriate capping.
-- **Defaults note**  
-  `--radius_het2het` is **off** by default (`0`). Passing `0` is interpreted internally as a minimal non‑zero radius (0.001 Å) to allow stable searches; functionally it behaves as “off” for practical selection.
+`extract_api` takes the options above as keyword arguments (`selection`, `max_atoms`, `min_atoms`, `radius`, `radius_het2het`, `include_h2o`, `exclude_backbone`, `add_linkh`, `selected_resn`, `modified_residue`, `ligand_charge`) and returns a dict with `outputs`, `counts` (atoms before and after truncation, per model), `charge_summary`, `n_link_hydrogens` and `uncapped_boundaries`.
 
 ## Citation
 
@@ -306,4 +109,5 @@ If you find this work helpful for your research, please cite:
 ```
 
 ## License
-`pdb2pocket` is available under a MIT License.
+
+pdb2pocket is available under the MIT License.

@@ -38,7 +38,7 @@ def test_parallel_extract_residue_charges_are_local(tmp_path, monkeypatch):
     def charge(name, value):
         result = extract.extract_api(
             [str(source)], "ZZZ", [str(tmp_path / f"{name}.pdb")],
-            modified_residue=f"ZZZ:{value}", add_linkh=False,
+            modified_residue=f"ZZZ:{value}", add_linkh=False, selection="radius",
         )
         return result["charge_summary"]["total_charge"]
 
@@ -74,7 +74,7 @@ def test_bad_extract_charge_preserves_outputs(tmp_path, input_count):
         output.write_bytes(b"previous PDB\n")
         output.with_suffix(".cif").write_bytes(b"previous CIF\n")
 
-    args = ["-c", "LIG", "-l", "LIG:bad"]
+    args = ["-c", "LIG", "-l", "LIG:bad", "--selection", "radius"]
     for source in sources:
         args.extend(["-i", str(source)])
     for output in outputs:
