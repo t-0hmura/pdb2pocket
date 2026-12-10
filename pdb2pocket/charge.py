@@ -81,10 +81,10 @@ def _residue_name(res) -> str:
 
 
 def _has_n_terminal_hydrogens(resname: str, atom_names: Set[str]) -> bool:
-    """NH3+ has H1-H3 (CHARMM: HT1-HT3); the PRO/HYP ring NH2+ has two of them
+    """NH3+ has H1-H3 (CHARMM: HT1-HT3); the PRO/HYP/DPR ring NH2+ has two of them
     (Amber: H2, H3; CHARMM: HN1, HN2)."""
     count = max(len({"H1", "H2", "H3"} & atom_names), len({"HT1", "HT2", "HT3"} & atom_names))
-    if resname in {"PRO", "HYP"}:
+    if resname in {"PRO", "HYP", "DPR"}:
         return max(count, len({"HN1", "HN2"} & atom_names)) >= 2
     return count == 3
 

@@ -95,7 +95,7 @@ def test_zero_radius_cuts_isolated_amino_acid_center_like_other_residues(
 @pytest.mark.parametrize("add_linkh", [True, False])
 @pytest.mark.parametrize(
     ("kept_element", "other_element", "expect_warning"),
-    [("C", "N", True), ("C", "C", True), ("N", "ZN", False)],
+    [("C", "N", False), ("C", "C", False), ("N", "C", True), ("N", "ZN", False)],
 )
 def test_model_boundary_warns_for_covalent_cut_without_cap_position(
     tmp_path, capsys, kept_element, other_element, expect_warning, add_linkh
