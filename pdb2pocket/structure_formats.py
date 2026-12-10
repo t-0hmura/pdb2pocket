@@ -952,6 +952,15 @@ def attach_template_metadata(structure: Any, template: CoordinateTemplate) -> No
         residue.xtra.setdefault("p2r_auth_icode", record.icode)
         residue.xtra.setdefault("p2r_auth_resname", record.resname)
         residue.xtra.setdefault("p2r_auth_segid", record.segid)
+    # Residues that repeat an input ID (numbers wrapped at 10000, a repeated chain)
+    # are told apart across inputs by their order.
+    seen: dict[tuple, int] = {}
+    for residue in structure.get_residues():
+        ident = residue_auth_identity(residue) + (str(residue.xtra.get("p2r_auth_segid", "")),)
+        copy = seen.get(ident, 0)
+        seen[ident] = copy + 1
+        if copy:
+            residue.xtra["p2r_auth_copy"] = copy
 
 
 def residue_auth_identity(residue: Any) -> tuple[str, str, str, str]:
@@ -1443,6 +1452,11 @@ def register_output_template_and_write_cif(
     if template is None:
         unregister_coordinate_template(pdb_path)
         if out_cif != pdb_path:
+            return None
+        text = pdb_path.read_text(encoding="utf-8", errors="replace")
+        if not any(line.startswith(("ATOM", "HETATM")) for line in text.splitlines()):
+            # A model without atoms: an mmCIF data block without atom records.
+            pdb_path.write_text("data_pdb2reaction\n#\n", encoding="utf-8")
             return None
         records, _ = read_pdb_atom_sites(pdb_path, warn_altloc=False)
         template = CoordinateTemplate(

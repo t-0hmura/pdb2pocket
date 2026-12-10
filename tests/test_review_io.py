@@ -222,7 +222,7 @@ def test_altloc_does_not_delete_a_water_with_the_same_residue_number(tmp_path):
     assert len(water) == 1 and water[0][22:26] == "   2"
 
 
-def test_wrapped_residue_numbers_do_not_merge_a_far_water(tmp_path):
+def _wrapped_water_pdb(tmp_path):
     # Residue numbers written modulo 10000 (MDAnalysis): water 10001 reads as water 1.
     lines, serial = [], 1
     for rec, name, resname, resseq, xyz in _peptide_rows():
@@ -236,6 +236,11 @@ def test_wrapped_residue_numbers_do_not_merge_a_far_water(tmp_path):
             serial += 1
     src = tmp_path / "in.pdb"
     src.write_text("".join(lines) + "END\n", encoding="utf-8")
+    return src
+
+
+def test_wrapped_residue_numbers_do_not_merge_a_far_water(tmp_path):
+    src = _wrapped_water_pdb(tmp_path)
     out = tmp_path / "model.pdb"
     extract_api([str(src)], "LIG", [str(out)])
     sol = [line for line in out.read_text(encoding="utf-8").splitlines() if line[17:20] == "SOL"
@@ -245,6 +250,16 @@ def test_wrapped_residue_numbers_do_not_merge_a_far_water(tmp_path):
     data = MMCIF2Dict(str(tmp_path / "model.cif"))
     numbers = [n for n, comp in zip(data["_atom_site.auth_seq_id"], data["_atom_site.auth_comp_id"]) if comp == "SOL"]
     assert numbers == ["1", "1", "1"]
+
+
+def test_wrapped_residue_numbers_keep_the_near_water_with_two_inputs(tmp_path):
+    src = _wrapped_water_pdb(tmp_path)
+    outs = [tmp_path / "m1.pdb", tmp_path / "m2.pdb"]
+    extract_api([str(src), str(src)], "LIG", [str(o) for o in outs])
+    for out in outs:
+        sol = [line for line in out.read_text(encoding="utf-8").splitlines() if line[17:20] == "SOL"
+               and line.startswith("ATOM")]
+        assert len(sol) == 3 and all(abs(float(line[30:38]) - 30.0) < 1.0 for line in sol)
 
 
 def _two_waters(near, far):
@@ -405,6 +420,14 @@ def test_labels_use_the_input_chain_and_numbers_for_mmcif(tmp_path, capsys):
     result = extract_api([str(src)], "B:ONE:500", [str(tmp_path / "model.pdb")], radius=0.0, selection="radius")
     assert result["uncapped_boundaries"] == [{"kept": "B:ONE:500:N1", "removed": "B:TWO:501:C2", "distance": 1.45}]
     assert "Center residues matched: resseq [500]" in capsys.readouterr().out
+
+
+def test_terminal_charge_log_uses_the_input_numbers_for_mmcif(tmp_path):
+    rows = [(rec, name, resname, resseq + 100, xyz) for rec, name, resname, resseq, xyz in _peptide_rows()]
+    src = _cif(tmp_path / "in.cif", rows)
+    result = CliRunner().invoke(cli, ["-i", str(src), "-c", "A:101", "-o", str(tmp_path / "m.pdb"), "-v", "3"])
+    assert result.exit_code == 0, result.output
+    assert "N-terminal ammonium MET 101: +1" in result.output
 
 
 def test_multi_input_warns_about_unrecognized_amino_acids(tmp_path, capsys):

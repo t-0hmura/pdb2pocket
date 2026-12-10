@@ -192,6 +192,15 @@ def test_emptied_glycine_center_with_mmcif_input_does_not_crash(tmp_path, capsys
     assert "A:GLY:6" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("n_inputs", [1, 2])
+def test_emptied_model_written_as_mmcif_is_an_mmcif_file(tmp_path, n_inputs):
+    paths = [str(_write(tmp_path / f"in{i}.pdb", _rows())) for i in range(n_inputs)]
+    output = tmp_path / "model.cif"
+    result = extract_api(paths, "A:GLY:6", [str(output)], max_atoms=10)
+    assert result["counts"][0]["kept_atoms"] == 0
+    assert output.read_text(encoding="utf-8").startswith("data_")
+
+
 # --- radius selection ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("n_inputs", [1, 2])

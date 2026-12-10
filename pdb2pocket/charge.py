@@ -64,7 +64,7 @@ def _residue_key_from_res(res) -> ResidueKey:
     chain_id, resseq, icode, resname = residue_auth_identity(res)
     hetflag = str(res.id[0])
     segid = str(res.xtra.get("p2r_auth_segid", getattr(res, "segid", "")) or "").strip()
-    return (chain_id, hetflag, str(resseq), icode, resname, segid)
+    return (chain_id, hetflag, str(resseq), icode, resname, segid, int(res.xtra.get("p2r_auth_copy", 0)))
 
 
 def _residue_key_from_fid(structure, fid: Tuple) -> ResidueKey:
@@ -73,6 +73,15 @@ def _residue_key_from_fid(structure, fid: Tuple) -> ResidueKey:
     """
     res = structure[fid[1]][fid[2]].child_dict[fid[3]]
     return _residue_key_from_res(res)
+
+
+def _auth_resseq(res):
+    """The input residue number (an int when it is one)."""
+    resseq = residue_auth_identity(res)[1]
+    try:
+        return int(resseq)
+    except ValueError:
+        return resseq
 
 
 def _residue_name(res) -> str:
@@ -181,7 +190,7 @@ def infer_present_terminal_cap_ids(
         if rn not in AMINO_ACIDS:
             continue
         atom_names = {atom.get_name().strip().upper() for atom in res}
-        if "OXT" in atom_names:
+        if atom_names & {"OXT", "OT2"}:  # OT2: CHARMM
             keep_ccap_ids.add(fid)
         if _has_n_terminal_hydrogens(rn, atom_names):
             keep_ncap_ids.add(fid)
@@ -256,34 +265,36 @@ def compute_charge_summary(structure,
                 # terminal group is in the model.
                 kept = fid in (keep_ncap_ids if rn == "NTER" else keep_ccap_ids)
                 q = float(amino_acids[rn]) if kept else 0.0
-            elif (rn in {"HIS", "HID", "HIE"} and fid not in neutral_ids
+            elif (rn in {"HIS", "HID", "HIE", "DHI"} and q == 0 and fid not in neutral_ids
                     and {"HD1", "HE2"} <= {a.get_name() for a in res}):
                 _echo_warning(
                     "[extract] %s has H on both ring N (HD1 and HE2) but counts 0 by its "
-                    "name %s; name it HIP to count +1.",
-                    _fmt_fid(structure, fid), residue_auth_identity(res)[3])
+                    "name %s; %s",
+                    _fmt_fid(structure, fid), residue_auth_identity(res)[3],
+                    "use --modified-residue 'DHI:1' to count +1." if rn == "DHI"
+                    else "name it HIP to count +1.")
             # Terminal-cap charge: a residue at a true chain terminus whose
             # terminal cap is KEPT (keep_ncap_ids / keep_ccap_ids from the
             # truncation logic) carries an ionized-terminus formal charge that
             # the internal amino_acids value omits. Mirror the cap atoms the
             # truncation preserves (N-cap N/H*; C-cap C/O/OXT):
-            #   C-terminus carboxylate (COO-, has OXT)       -> -1
-            #   N-terminus ammonium    (NH3+, has H1/H2/H3;
-            #                           PRO/HYP NH2+, two)    -> +1
+            #   C-terminus carboxylate (COO-, has OXT or OT2) -> -1
+            #   N-terminus ammonium    (NH3+, has H1-H3 or HT1-HT3;
+            #                           PRO/HYP/DPR NH2+, two) -> +1
             # TER-break caps have neither OXT nor NH3+ Hs, so they stay neutral.
             if keep_ccap_ids or keep_ncap_ids:
                 atom_names = {a.get_name() for a in res}
-                if fid in keep_ccap_ids and "OXT" in atom_names \
+                if fid in keep_ccap_ids and atom_names & {"OXT", "OT2"} \
                         and rn not in C_TERMINAL_RESNAMES:
                     q -= 1.0
                     terminal_corrections.append(
-                        (residue_auth_identity(res)[3], res.id[1], -1)
+                        (residue_auth_identity(res)[3], _auth_resseq(res), -1)
                     )
                 if fid in keep_ncap_ids and _has_n_terminal_hydrogens(rn, atom_names) \
                         and rn not in N_TERMINAL_RESNAMES:
                     q += 1.0
                     terminal_corrections.append(
-                        (residue_auth_identity(res)[3], res.id[1], 1)
+                        (residue_auth_identity(res)[3], _auth_resseq(res), 1)
                     )
             aa_charge += q
         elif rn in ION:

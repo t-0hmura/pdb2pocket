@@ -114,6 +114,20 @@ def test_digit_names_use_the_reading_that_matches_and_stop_when_both_match(tmp_p
     assert _ids(resolve_substrate_residues(st, "A:004:503")) == ["A:503::004"]
 
 
+def test_selector_errors_give_examples_that_work_without_a_chain_id(tmp_path):
+    rows, od = _complex(tmp_path)
+    rows += _het("004", 503, [("C1", "C", (od[0] + 7.0, od[1], od[2] + 6.0))])
+    rows += [r[:5] + ("A",) + r[6:] for r in _het("LIG", 100, [("C1", "C", (od[0] + 8.0, od[1], od[2] + 7.0))])]
+    rows = [r[:3] + (" ",) + r[4:] for r in rows]
+    st = load_structure(_write_pdb(tmp_path / "c.pdb", rows), "c")
+    with pytest.raises(ValueError, match="for example '503'"):
+        resolve_substrate_residues(st, "004")
+    with pytest.raises(ValueError, match="for example '100A'"):
+        resolve_substrate_residues(st, "100")
+    assert [residue_auth_identity(r)[3] for r in resolve_substrate_residues(st, "503")] == ["004"]
+    assert [residue_auth_identity(r)[3] for r in resolve_substrate_residues(st, "100A")] == ["LIG"]
+
+
 def test_selector_without_insertion_code_selects_the_residue_without_one(tmp_path):
     ser = [r for r in _rows() if r[4] == 8]
     rows = [r[:2] + ("SER", "A", 60, "") + r[6:] for r in ser]
@@ -267,6 +281,21 @@ def test_charmm_n_terminal_hydrogens_count_the_terminal_charge(tmp_path):
     assert pro["total_charge"] == 1.0
 
 
+def _coords(path):
+    return [line[30:54] for line in open(path) if line.startswith(("ATOM", "HETATM"))]
+
+
+@pytest.mark.parametrize("selection", ["rule", "radius"])
+@pytest.mark.parametrize("center", ["A:1,A:14", "A:2", "A:13"])
+def test_charmm_terminal_names_give_the_amber_model(tmp_path, selection, center):
+    charmm_names = {(1, "H1"): "HT1", (1, "H2"): "HT2", (1, "H3"): "HT3", (14, "O"): "OT1", (14, "OXT"): "OT2"}
+    amber = _summary(_write_pdb(tmp_path / "a.pdb", _rows()), center, tmp_path, "a", selection=selection)
+    charmm = _summary(_write_pdb(tmp_path / "c.pdb", _rows(atom_rename=charmm_names)), center, tmp_path, "c",
+                      selection=selection)
+    assert charmm["total_charge"] == amber["total_charge"]
+    assert _coords(tmp_path / "out_c.pdb") == _coords(tmp_path / "out_a.pdb")
+
+
 _HIS = [("N", "N", (0.0, 1.4, 0.0)), ("H", "H", (-0.9, 1.8, 0.0)), ("CA", "C", (0.0, 0.0, 0.0)),
         ("HA", "H", (-0.5, -0.4, -0.9)), ("CB", "C", (1.5, -0.4, 0.0)), ("CG", "C", (2.0, -1.8, 0.0)),
         ("ND1", "N", (1.3, -2.9, 0.0)), ("HD1", "H", (0.3, -2.9, 0.0)), ("CD2", "C", (3.3, -2.2, 0.0)),
@@ -283,6 +312,19 @@ def test_his_with_h_on_both_ring_n_warns_and_counts_by_name(tmp_path, monkeypatc
     summary = _summary(_write_pdb(tmp_path / "h.pdb", rows), "A:50", tmp_path, "h")
     assert summary["total_charge"] == 0.0
     assert any("A:50 HIS" in w and "HD1 and HE2" in w and "HIP" in w for w in warnings)
+
+
+def test_d_his_with_h_on_both_ring_n_warns(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(charge_module, "_echo_warning",
+                        lambda msg, *args: warnings.append(charge_module._format_echo_message(msg, *args)))
+    rows = [("ATOM", n, "DHI", "A", 50, "", xyz, el, "") for n, el, xyz in _HIS]
+    path = _write_pdb(tmp_path / "h.pdb", rows)
+    assert _summary(path, "A:50", tmp_path, "h")["total_charge"] == 0.0
+    assert any("A:50 DHI" in w and "--modified-residue 'DHI:1'" in w for w in warnings)
+    warnings.clear()
+    assert _summary(path, "A:50", tmp_path, "m", modified_residue="DHI:1")["total_charge"] == 1.0
+    assert not any("HD1 and HE2" in w for w in warnings)
 
 
 # ---------------------------------------------------------------- residue names

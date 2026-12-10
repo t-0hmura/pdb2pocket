@@ -35,7 +35,7 @@ Residues with any atom within `-r` (default 2.6 Å; `-r 0` turns this off) of a 
 ### In both selections
 
 - A selected CYS whose SG is within 2.5 Å of another SG brings its partner.
-- A selected PRO, HYP or DPR brings the residue before it, which keeps CA, C and O for the peptide bond into the ring N (an ACE cap is kept whole); a PRO, HYP or DPR brought this way brings the residue before it too.
+- A selected PRO, HYP or DPR brings the residue before it, which keeps CA, C and O for the peptide bond into the ring N, and with `--selection radius` also its side chain (an ACE cap is kept whole); a PRO, HYP or DPR brought this way brings the residue before it too.
 - Each carbon whose bonded partner was removed gets a hydrogen at 1.09 Å along the cut bond. The caps follow a `TER` line as `HETATM` records with atom name `HL`, residue name `LKH` and chain `L`. `--no-add-linkh` leaves them out.
 - Waters (`HOH`, `WAT`, `H2O`, `DOD`, `TIP`, `TIP3`, `SOL`) are selected unless `--no-include-h2o` is given.
 

@@ -57,11 +57,11 @@ CATIONIC_ATOMS: Dict[str, Set[str]] = {
     "DAR": {"NE", "NH1", "NH2"},
 }
 HIS_RING_N = {"ND1", "NE2"}
-C_TERMINAL_ATOMS = {"O", "OXT"}
-BACKBONE_HEAVY = {"N", "CA", "C", "O", "OXT"}
+C_TERMINAL_ATOMS = {"O", "OXT", "OT1", "OT2"}       # OT1, OT2: CHARMM
+BACKBONE_HEAVY = {"N", "CA", "C"} | C_TERMINAL_ATOMS
 PEPTIDE_N_SIDE = {"CA", "C", "O"}        # heavy atoms the N-side residue keeps for a peptide unit
 PEPTIDE_C_SIDE = {"N", "CA"}             # heavy atoms the C-side residue keeps
-C_TERMINAL_GROUP = {"CA", "C", "O", "OXT"}
+C_TERMINAL_GROUP = {"CA", "C"} | C_TERMINAL_ATOMS
 PEPTIDE_BOND_MAX = 1.9                   # Å, C(i)–N(i+1) of a peptide bond
 _NOT_METAL = {"NH4", "H3O+", "H3O", "HE+", "HZ+"}
 
@@ -163,7 +163,7 @@ def _charged_groups(res: PDB.Residue.Residue) -> List[Tuple[int, List[PDB.Atom.A
         groups.append((1, [a for a in res if a.get_name() in CATIONIC_ATOMS[name]]))
     elif name in ("HIS", "DHI") and _his_is_cationic(res):
         groups.append((1, [a for a in res if a.get_name() in HIS_RING_N]))
-    if any(a.get_name() == "OXT" for a in res):
+    if any(a.get_name() in {"OXT", "OT2"} for a in res):
         groups.append((-1, [a for a in res if a.get_name() in C_TERMINAL_ATOMS]))
     return [(sign, atoms) for sign, atoms in groups if atoms]
 

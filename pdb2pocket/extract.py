@@ -28,6 +28,7 @@ from pdb2pocket.structure_formats import (
     CIF_SUFFIXES,
     attach_template_metadata,
     companion_cif_path,
+    is_cif_path,
     coordinate_template_for,
     register_output_template_and_write_cif,
     residue_auth_identity,
@@ -63,16 +64,18 @@ from pdb2pocket.utils import _echo_info, log_charge_summary, lossless_int
 __all__ = ["extract", "extract_api"]
 
 
+# CHARMM names the terminal atoms HT1-HT3 (HN1, HN2 on PRO) and OT1, OT2.
+N_TERMINAL_H: Set[str] = {"H1", "H2", "H3", "HT1", "HT2", "HT3", "HN1", "HN2"}
+C_TERMINAL_O: Set[str] = {"OXT", "OT1", "OT2"}
 BACKBONE_ATOMS: Set[str] = {
-    "N", "C", "O", "CA", "OXT",
-    "H", "H1", "H2", "H3", "HN", "HA", "HA2", "HA3",
-}
+    "N", "C", "O", "CA", "H", "HN", "HA", "HA2", "HA3",
+} | N_TERMINAL_H | C_TERMINAL_O
 # When --exclude-backbone true, remove the full main-chain set:
 BACKBONE_ALL: Set[str] = BACKBONE_ATOMS
 # Residues whose N is in a ring with CA: they keep N and CA (D-proline as well).
 PROLINE_RESNAMES = frozenset({"PRO", "HYP", "DPR"})
 # Ring atoms of a proline that --exclude-backbone keeps.
-PROLINE_RING_MAIN_CHAIN: Set[str] = {"N", "CA", "HA", "H", "H1", "H2", "H3"}
+PROLINE_RING_MAIN_CHAIN: Set[str] = {"N", "CA", "HA", "H"} | N_TERMINAL_H
 
 
 DISULFIDE_CUTOFF = 2.5   # Å Sγ–Sγ (SG–SG)
@@ -142,9 +145,11 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     "-o", "--output", "output_pdb",
     type=str, multiple=True, default=(),
     help=(
-        "Output PDB path(s); a path ending in .cif or .mmcif is written as mmCIF. For mmCIF or "
-        "oversized-PDB input, a .cif companion with the original chain/residue IDs is written "
-        "automatically. One path creates multi-MODEL output; N paths create one output per input."
+        "Output PDB path(s); a path ending in .cif or .mmcif is written as mmCIF. For mmCIF input, "
+        "and for PDB input with numbers that overflow the PDB columns or repeat, residues that "
+        "differ only by segid, altlocs, several MODELs or repeated atom names, a .cif companion "
+        "with the original chain/residue IDs is written automatically. One path creates "
+        "multi-MODEL output; N paths create one output per input."
     ),
 )
 @click.option(
@@ -537,10 +542,11 @@ def _require_matches(label: str, matches, coded) -> None:
         return
     if coded:
         chain, resseq, icode, _ = residue_auth_identity(coded[0])
+        example = f"{chain}:{resseq}{icode}" if chain else f"{resseq}{icode}"
         raise ValueError(
             f"Residue '{label}' matches no residue without an insertion code, only "
             f"{', '.join(_fmt_res_id(r) for r in coded[:5])}. Add the insertion code, "
-            f"for example '{chain}:{resseq}{icode}'."
+            f"for example '{example}'."
         )
     raise ValueError(f"Residue '{label}' not found in complex.")
 
@@ -722,10 +728,12 @@ def _resolve_selector_token(complex_struct, token: str) -> List[PDB.Residue.Resi
                      if residue_auth_identity(r)[3].upper() == token.upper()]
     if id_hits and name_hits:
         chain, resseq, icode, resname = residue_auth_identity(name_hits[0])
+        # Without a chain ID the chain:name:number form cannot be written; a number can.
+        use = (f"the chain:name:number form, for example '{chain}:{resname}:{resseq}{icode}'" if chain
+               else f"the residue number, for example '{resseq}{icode}'")
         raise ValueError(
             f"Selector '{token}' matches residue number {', '.join(_fmt_res_id(r) for r in id_hits[:5])} "
-            f"and residue name {', '.join(_fmt_res_id(r) for r in name_hits[:5])}. Use the "
-            f"chain:name:number form, for example '{chain}:{resname}:{resseq}{icode}'."
+            f"and residue name {', '.join(_fmt_res_id(r) for r in name_hits[:5])}. Use {use}."
         )
     if id_hits or (as_id and not name_hits):
         return find_substrate_by_idspec(complex_struct, token)
@@ -1202,8 +1210,8 @@ def _proline_terminal_ncaps(structure, selected_ids: Set[Tuple], *, amino_acids:
 
 RULE_NSIDE_KEEP: Set[str] = {"CA", "HA", "HA2", "HA3", "C", "O"}
 RULE_CSIDE_KEEP: Set[str] = {"N", "H", "HN", "CA", "HA", "HA2", "HA3"}
-RULE_CTERM_KEEP: Set[str] = RULE_NSIDE_KEEP | {"OXT"}
-RULE_NTERM_KEEP: Set[str] = RULE_CSIDE_KEEP | {"H1", "H2", "H3"}
+RULE_CTERM_KEEP: Set[str] = RULE_NSIDE_KEEP | C_TERMINAL_O
+RULE_NTERM_KEEP: Set[str] = RULE_CSIDE_KEEP | N_TERMINAL_H
 
 
 def add_rule_peptides(structure, selected_ids: Set[Tuple], peptides: Iterable):
@@ -1513,12 +1521,12 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], center_ids: Set[Tupl
 
             # N-terminal cap deletion (only for amino acids; skip if PRO/HYP or explicitly kept)
             if (standard_resname(n_res) in amino_acids) and (standard_resname(n_res) not in PROLINE_RESNAMES) and (n_id not in keep_ncap_ids):
-                add(n_id, {"N", "H", "H1", "H2", "H3", "HN"})
+                add(n_id, {"N", "H", "HN"} | N_TERMINAL_H)
             # C-terminal cap deletion (only for amino acids; skip if explicitly kept, and
             # for an ACE cap, whose C and O are the cap itself)
             if (standard_resname(c_res) in amino_acids) and (c_id not in keep_ccap_ids) \
                     and standard_resname(c_res) != "ACE":
-                add(c_id, {"C", "O", "OXT"})
+                add(c_id, {"C", "O"} | C_TERMINAL_O)
 
             # Isolated stretch – remove CA/HA* (only for amino acids; except PRO/HYP
             # and residues that keep a terminal group on CA)
@@ -1538,7 +1546,7 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], center_ids: Set[Tupl
                 continue
             if standard_resname(res) in amino_acids and standard_resname(res) != "ACE":  # ACE stays whole
                 if standard_resname(res) in PROLINE_RESNAMES:
-                    to_remove = BACKBONE_ALL - {"N", "CA", "HA", "H", "H1", "H2", "H3"}
+                    to_remove = BACKBONE_ALL - PROLINE_RING_MAIN_CHAIN
                 else:
                     to_remove = BACKBONE_ALL
                 skip.setdefault(fid, set()).update(to_remove)
@@ -1567,7 +1575,7 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], center_ids: Set[Tupl
             prev_fid = prev_res.get_full_id()
             if prev_fid in selected_ids:
                 sk = skip.setdefault(prev_fid, set())
-                for nm in ("C", "O", "OXT"):
+                for nm in ("C", "O") + tuple(sorted(C_TERMINAL_O)):
                     if nm in sk:
                         sk.remove(nm)
 
@@ -2331,7 +2339,7 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
                 skip_map,
                 link_coordinates=link_coords if args.add_linkh else (),
             ),
-            warn=(m == 1),
+            warn=(m == 1 and not any(is_cif_path(p) for p in args.output_pdb)),
         ))
 
     # ==== Charge summary (first model only) ====
@@ -2694,7 +2702,7 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
             skip_map,
             link_coordinates=link_coords if args.add_linkh else (),
         )
-        output_template = _template_or_none_if_empty(output_template)
+        output_template = _template_or_none_if_empty(output_template, warn=not is_cif_path(output_path))
         cif_path = register_output_template_and_write_cif(output_path, output_template)
         if cif_path is not None:
             outputs.append(str(cif_path))
