@@ -8,7 +8,7 @@ description = "Active Site Structure Extracter for QM/MM and Cluster model calcu
 readme = "README.md"
 authors = [{name = "Takuto Ohmura"}]
 license = {file = "LICENSE"}
-version = "2.1.0"
+version = "1.0.0"
 requires-python = ">=3.11"
 dependencies = [
     'numpy',
