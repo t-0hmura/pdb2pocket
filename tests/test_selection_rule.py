@@ -432,3 +432,92 @@ def test_c_terminal_main_chain_of_a_selected_residue_brings_no_salt_bridge(tmp_p
     residues = _residues(output)
     assert set(residues) == {("ALA", 1)}
     assert _heavy_names(residues, ("ALA", 1)) == {"CB"}
+
+
+def _peptide_rows(rename=None, skip=(), max_resseq=None):
+    """(record, name, resname, resseq, xyz) rows of the test peptide."""
+    rows = []
+    for row in _PEPTIDE.splitlines():
+        resseq, resname, name, x, y, z = row.split()
+        resseq = int(resseq)
+        if (max_resseq is not None and resseq > max_resseq) or (resseq, name) in skip:
+            continue
+        resname = (rename or {}).get(resseq, resname)
+        rows.append(("ATOM", name, resname, resseq, (float(x), float(y), float(z))))
+    return rows
+
+
+def _write_rows(path, rows):
+    path.write_text("".join(_atom_line(rec, i, name, resname, resseq, xyz, name[0])
+                            for i, (rec, name, resname, resseq, xyz) in enumerate(rows, start=1))
+                    + "END\n", encoding="utf-8")
+    return path
+
+
+def test_side_chain_polarity_does_not_count_the_main_chain(tmp_path):
+    # ALA 1 touches the center carbon with CB only; its main-chain O is 3.0 Å from the center O.
+    from Bio import PDB
+    from pdb2pocket.selection import classify_residues
+
+    rows = [("ATOM", "N", "ALA", 1, (0.0, 0.0, 0.0)), ("ATOM", "CA", "ALA", 1, (1.46, 0.0, 0.0)),
+            ("ATOM", "C", "ALA", 1, (2.0, 1.42, 0.0)), ("ATOM", "O", "ALA", 1, (1.3, 2.42, 0.0)),
+            ("ATOM", "CB", "ALA", 1, (2.0, -0.8, 1.2)),
+            ("HETATM", "C1", "LIG", 200, (2.0, -2.3, 3.6)), ("HETATM", "O1", "LIG", 200, (1.3, 2.42, 3.0))]
+    structure = PDB.PDBParser(QUIET=True).get_structure("s", str(_write_rows(tmp_path / "in.pdb", rows)))
+    residues = {r.get_resname(): r for r in structure.get_residues()}
+    units, _ = classify_residues(structure, [residues["LIG"]], True)
+
+    assert units[residues["ALA"].get_full_id()].polar is False
+    assert [u.polar for uid, u in units.items() if isinstance(uid, PeptideUnit)] == [True]
+
+
+def test_fit_atom_range_keeps_a_unit_that_would_come_back():
+    a, b = ("s", 0, "A", (" ", 1, " ")), ("s", 0, "A", (" ", 2, " "))
+    units = {a: Unit(sphere=2, polar=False, distance=5.0, reason="x"),   # removed first
+             b: Unit(sphere=2, polar=True, distance=5.0, reason="x")}
+
+    def count(ids):  # a returns with b, as a disulfide partner does
+        return 10 + (20 if a in ids or b in ids else 0) + (5 if b in ids else 0)
+
+    kept, n_atoms, removed, added = fit_atom_range(units, [], count, max_atoms=30, min_atoms=0)
+    assert (kept, n_atoms, [fid for fid, _ in removed], added) == ({a}, 30, [b], [])
+
+
+def test_fit_atom_range_fills_up_to_min_atoms_after_removals():
+    x, z, w = (("s", 0, "A", (" ", i, " ")) for i in (1, 2, 3))
+    units = {x: Unit(sphere=2, polar=False, distance=5.0, reason="x")}
+    fill = [(z, Unit(sphere=2, polar=True, distance=4.0, reason="hydrogen bond")),
+            (w, Unit(sphere=2, polar=False, distance=6.0, reason="nearest"))]
+    size = {x: 20, z: 8, w: 10}
+
+    def count(ids):
+        return 10 + sum(size[i] for i in ids)
+
+    kept, n_atoms, removed, added = fit_atom_range(units, fill, count, max_atoms=25, min_atoms=22)
+    assert (kept, n_atoms, [fid for fid, _ in removed], [fid for fid, _ in added]) == ({z}, 18, [x], [z])
+
+
+def test_end_cap_reached_by_a_peptide_unit_is_kept_whole(tmp_path):
+    # NME 3 built on residue 3; the center touches the ALA 2 main-chain O (unit ALA 2 - NME 3).
+    xyz = {(resseq, name): pos for _, name, _, resseq, pos in _peptide_rows()}
+    rows = _peptide_rows(max_resseq=2)
+    rows += [("ATOM", "N", "NME", 3, xyz[(3, "N")]), ("ATOM", "H", "NME", 3, xyz[(3, "H")]),
+             ("ATOM", "CH3", "NME", 3, xyz[(3, "CA")]), ("ATOM", "HH31", "NME", 3, xyz[(3, "HA")])]
+    rows.append(("HETATM", "C1", "LIG", 200, BACKBONE_SITE))
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(_write_rows(tmp_path / "in.pdb", rows))], "LIG", [str(output)])
+
+    assert set(_residues(output)[("NME", 3)]) == {"N", "H", "CH3", "HH31"}
+    assert result["uncapped_boundaries"] == []
+
+
+def test_proline_brought_for_a_proline_brings_its_own_n_side_neighbor(tmp_path):
+    # Residue 3 renamed PRO: PRO 4 brings PRO 3, whose ring N needs ALA 2.
+    rows = _peptide_rows(rename={3: "PRO"}, skip={(3, "H")}) + [("HETATM", "C1", "LIG", 200, PRO_SITE)]
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(_write_rows(tmp_path / "in.pdb", rows))], "LIG", [str(output)])
+
+    residues = _residues(output)
+    assert {("ALA", 2), ("PRO", 3), ("PRO", 4)} <= set(residues)
+    assert _heavy_names(residues, ("ALA", 2)) == {"CA", "C", "O"}
+    assert result["uncapped_boundaries"] == []

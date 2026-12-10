@@ -146,10 +146,12 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     type=click.Choice(["rule", "radius"]), default="rule", show_default=True,
     help=(
         "Residue selection. 'rule': residues with a heavy atom within 3.5 angstrom of a center "
-        "heavy atom, waters whose O is within 3.2 angstrom of a center N/O, salt-bridge partners "
-        "(4.0 angstrom) of the selected charged residues and residues coordinating selected metal "
-        "ions; only the main chain touching the centers is kept, and the model is fitted to "
-        "--min-atoms/--max-atoms. 'radius': -r and --radius-het2het."
+        "heavy atom, waters whose O is within 3.2 angstrom of a center N/O, then salt-bridge partners "
+        "(4.0 angstrom) of the selected charged side chains, residues and waters coordinating selected "
+        "metal ions, and hydrogen-bond partners (3.2 angstrom) of the centers and the selected side "
+        "chains and waters; the main chain is kept only as peptide units on the side that touches a "
+        "center or takes part in these contacts, and the model is fitted to --min-atoms/--max-atoms. "
+        "'radius': -r and --radius-het2het."
     ),
 )
 @click.option(
@@ -158,7 +160,8 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     help=(
         "Largest model (all atoms, cap hydrogens included) for --selection rule. Above it, "
         "residues are removed: second-sphere nonpolar, second-sphere polar, first-sphere nonpolar, "
-        "second-sphere chargeable (Asp/Glu/Lys/Arg/His, charged ions), first-sphere polar, then "
+        "second-sphere chargeable (Asp/Glu/Lys/Arg/His, other charged amino acids, charged ions), "
+        "first-sphere polar, then "
         "first-sphere chargeable, the farthest from the centers first."
     ),
 )
@@ -344,7 +347,7 @@ def _check_selection_options(ctx: click.Context, selection: str, max_atoms: int,
         if unused:
             raise click.UsageError(
                 f"{', '.join(unused)} apply to --selection radius; --selection rule (default) "
-                "uses fixed cutoffs and keeps only the main chain touching the centers."
+                "uses fixed cutoffs and keeps the main chain only as peptide units."
             )
         if min_atoms > max_atoms:
             raise click.UsageError(f"--min-atoms {min_atoms} is larger than --max-atoms {max_atoms}.")
@@ -922,17 +925,33 @@ def augment_disulfides(structure, selected_ids: Set[Tuple],
 
 #   Proline augmentation (N-side neighbor inclusion; TER-aware)
 
-def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, report: bool = True, amino_acids: Mapping[str, int] = AMINO_ACIDS):
+def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, report: bool = True,
+                                  repeat: bool = False, amino_acids: Mapping[str, int] = AMINO_ACIDS):
     """
     Ensure that if a selected PRO/HYP is not at the N-terminus, the immediately
-    preceding (N-side) amino-acid residue is also selected.
+    preceding (N-side) amino-acid residue is also selected. With ``repeat``, a PRO/HYP
+    added this way brings its own preceding residue too (rule selection); without it,
+    one pass as in pdb2reaction extract 0.10.0 (radius selection).
 
     Notes
     -----
     Uses peptide adjacency (C–N ≤ 1.9 Å) to avoid crossing TER boundaries.
     """
     added = 0
-    for fid in list(selected_ids):
+    pending = list(selected_ids)
+    while pending:
+        new_ids = _proline_prev_pass(structure, selected_ids, pending, amino_acids)
+        added += len(new_ids)
+        pending = new_ids if repeat else []
+    if added and report:
+        _echo_info("[extract] Added %d N-side neighbor residues for PRO/HYP (TER-aware).", added)
+
+
+def _proline_prev_pass(structure, selected_ids: Set[Tuple], fids: Iterable[Tuple],
+                       amino_acids: Mapping[str, int]) -> List[Tuple]:
+    """Add the peptide-bonded N-side neighbor of each PRO/HYP in ``fids``; return the new ids."""
+    new_ids: List[Tuple] = []
+    for fid in list(fids):
         model_id, chain_id, res_id = fid[1], fid[2], fid[3]
         res: PDB.Residue.Residue = structure[model_id][chain_id].child_dict[res_id]
         if standard_resname(res) not in {"PRO", "HYP"}:
@@ -956,9 +975,8 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, report
         prev_fid = prev_res.get_full_id()
         if prev_fid not in selected_ids:
             selected_ids.add(prev_fid)
-            added += 1
-    if added and report:
-        _echo_info("[extract] Added %d N-side neighbor residues for PRO/HYP (TER-aware).", added)
+            new_ids.append(prev_fid)
+    return new_ids
 
 
 def _center_terminal_caps(structure, center_ids: Set[Tuple], *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Tuple[Set[Tuple], Set[Tuple]]:
@@ -1017,6 +1035,7 @@ RULE_NSIDE_KEEP: Set[str] = {"CA", "HA", "HA2", "HA3", "C", "O"}
 RULE_CSIDE_KEEP: Set[str] = {"N", "H", "HN", "CA", "HA", "HA2", "HA3"}
 RULE_CTERM_KEEP: Set[str] = RULE_NSIDE_KEEP | {"OXT"}
 RULE_NTERM_KEEP: Set[str] = RULE_CSIDE_KEEP | {"H1", "H2", "H3"}
+CAP_RESNAMES: Set[str] = {"ACE", "NME", "NHE"}  # end caps: kept whole when a peptide unit reaches them
 
 
 def add_rule_peptides(structure, selected_ids: Set[Tuple], peptides: Iterable):
@@ -1025,7 +1044,7 @@ def add_rule_peptides(structure, selected_ids: Set[Tuple], peptides: Iterable):
     N-side residue and N, H and CA of its C-side residue; a unit at a chain end or break
     keeps the terminal group of its one residue (CA, C, O, OXT, or N, H1-H3 and CA). A
     residue added only for these keeps no side chain (PRO/HYP keep the ring) and counts
-    as neutral.
+    as neutral. An ACE, NME or NHE end cap is kept whole.
 
     Returns (keep_ncap_ids, keep_ccap_ids, partial_ids, keep_names).
     """
@@ -1041,6 +1060,9 @@ def add_rule_peptides(structure, selected_ids: Set[Tuple], peptides: Iterable):
         for fid, keep in ((unit.n_side, n_keep), (unit.c_side, c_keep)):
             if fid is None:
                 continue
+            res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+            if res.get_resname().strip() in CAP_RESNAMES:
+                keep = {a.get_name() for a in res}
             if fid not in selected_ids:
                 selected_ids.add(fid)
                 if standard_resname(structure[fid[1]][fid[2]].child_dict[fid[3]]) not in {"PRO", "HYP"}:
@@ -1092,7 +1114,7 @@ def _rule_build(structure,
     keep_ncap_ids |= kn
     keep_ccap_ids |= kc
     before_pro = set(selected_ids)
-    augment_proline_prev_neighbor(structure, selected_ids, report=report, amino_acids=amino_acids)
+    augment_proline_prev_neighbor(structure, selected_ids, report=report, repeat=True, amino_acids=amino_acids)
     # A residue added only for the peptide bond into a PRO/HYP ring N keeps CA, C and O,
     # like the N-side neighbor of a main-chain contact (no side chain, neutral).
     for fid in selected_ids - before_pro:
@@ -1810,6 +1832,7 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
             else:
                 seen.sphere = min(seen.sphere, unit.sphere)
                 seen.polar = seen.polar or unit.polar
+                seen.charged = seen.charged or unit.charged
                 seen.distance = min(seen.distance, unit.distance)
         for fid, unit in fill:
             key = _residue_key_from_fid(st, fid)

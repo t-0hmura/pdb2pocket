@@ -243,19 +243,14 @@ def classify_residues(
     def distance(res) -> float:
         return _min_distance(_heavy(res), center_xyz)
 
-    def contacts(res, partner_np: Sequence[PDB.Atom.Atom], partner_heavy: Sequence[PDB.Atom.Atom],
+    def contacts(res, partner_np: Sequence[PDB.Atom.Atom],
                  partner_metals: Sequence[PDB.Atom.Atom]) -> bool:
-        """Polar contact: N/O/S within 3.2 Å of a partner N/O, a charged group within
-        4.0 Å of a partner heavy atom, or an N/O/S within 2.8 Å of a partner metal."""
-        nos = _polar(res, ("N", "O", "S"))
+        """Polar contact of the atoms the residue keeps (an amino acid without its main
+        chain): an N/O/S within 3.2 Å of a partner N/O or within 2.8 Å of a partner metal."""
+        nos = _polar(side_atoms(res), ("N", "O", "S"))
         if partner_np:
             if _within(NeighborSearch(list(partner_np)), nos, HBOND_CUTOFF):
                 return True
-        if partner_heavy:
-            ns_p = NeighborSearch(list(partner_heavy))
-            for _sign, charged in _charged_groups(res):
-                if _within(ns_p, charged, SALT_BRIDGE_CUTOFF):
-                    return True
         if partner_metals:
             ns_m = NeighborSearch(list(partner_metals))
             if _within(ns_m, nos, METAL_COORD_CUTOFF):
@@ -358,7 +353,7 @@ def classify_residues(
 
     for fid, unit in units.items():
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
-        if _is_metal(res) or is_water(res) or contacts(res, center_np, center_heavy, center_metals):
+        if _is_metal(res) or is_water(res) or contacts(res, center_np, center_metals):
             unit.polar = True
 
     # Second sphere: salt-bridge partners of the charged side chains selected so far (a
@@ -488,9 +483,10 @@ def fit_atom_range(
     ``unit_ids``. Above ``max_atoms``, units are removed by tier
     (second sphere nonpolar → second sphere polar → first sphere nonpolar →
     second sphere chargeable → first sphere polar → first sphere chargeable),
-    the farthest from the centers first. Below
-    ``min_atoms``, ``fill_candidates`` are added in order until the first one that
-    would take the model over ``max_atoms``.
+    the farthest from the centers first; a unit whose removal leaves the count unchanged
+    (it returns with a kept residue) is kept. Below ``min_atoms``, also after removals,
+    ``fill_candidates`` are added in order until the first one that would take the model
+    over ``max_atoms``.
 
     Returns (unit_ids, n_atoms, removed, added).
     """
@@ -502,12 +498,15 @@ def fit_atom_range(
     if n_atoms > max_atoms:
         order = sorted(units.items(), key=lambda kv: (kv[1].removal_key, unit_sort_key(kv[0])))
         for fid, unit in order:
+            n_trial = count_atoms(current - {fid})
+            if n_trial == n_atoms:
+                continue  # it comes back with a kept residue (disulfide partner, --selected-resn)
             current.discard(fid)
             removed.append((fid, unit))
-            n_atoms = count_atoms(current)
+            n_atoms = n_trial
             if n_atoms <= max_atoms:
                 break
-    elif n_atoms < min_atoms:
+    if n_atoms < min_atoms:
         for fid, unit in fill_candidates:
             trial = current | {fid}
             n_trial = count_atoms(trial)
