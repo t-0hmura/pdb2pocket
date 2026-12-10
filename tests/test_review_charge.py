@@ -165,6 +165,12 @@ def test_ligand_charge_keeps_the_charge_of_mixed_case_amino_acids(tmp_path):
     assert mapped["total_charge"] == plain["total_charge"] - 2
 
 
+def _asp_ids(path):
+    """Chain, number and insertion code of each ASP in a model PDB; the second segment's
+    residues keep their numbers with a free insertion code."""
+    return {line[21:27] for line in open(path) if line.startswith("ATOM") and line[17:20] == "ASP"}
+
+
 def _two_segments(tmp_path, models):
     seg_a = _rows(max_resseq=5, chain=" ", segid="PROA")
     seg_b = _rows(max_resseq=5, chain=" ", segid="PROB", dz=6.0)
@@ -179,11 +185,10 @@ def test_residues_that_differ_only_by_segid_are_kept_and_counted_apart(tmp_path,
     path = _two_segments(tmp_path, models)
     plain = extract_api([path], "LIG", [str(tmp_path / "a.pdb")])
     mapped = _summary(path, "LIG", tmp_path, "b", ligand_charge="LIG:0")
-    asp = [k for k in _residues(tmp_path / "a.pdb") if k[0] == "ASP"]
-    assert len(asp) == 2
+    assert len(_asp_ids(tmp_path / "a.pdb")) == 2
     assert plain["charge_summary"]["total_charge"] == mapped["total_charge"] == -2.0
     multi = extract_api([path, path], "LIG", [str(tmp_path / "m1.pdb"), str(tmp_path / "m2.pdb")])
-    assert len([k for k in _residues(tmp_path / "m1.pdb") if k[0] == "ASP"]) == 2
+    assert len(_asp_ids(tmp_path / "m1.pdb")) == 2
     assert multi["charge_summary"]["total_charge"] == -2.0
 
 
