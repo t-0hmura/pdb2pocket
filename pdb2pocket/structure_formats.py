@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Collection, Iterable, Optional, Sequence
 
 import numpy as np
 
@@ -25,7 +25,7 @@ from pdb2pocket.altloc import (
     occupancy_rank,
     parsed_occupancy,
 )
-from pdb2pocket.residue_data import TERMINAL_RESNAME_BASE
+from pdb2pocket.residue_data import TERMINAL_RESNAME_BASE, WATER_RES
 
 
 logger = logging.getLogger(__name__)
@@ -60,10 +60,11 @@ class AtomSiteRecord:
     x: float = 0.0
     y: float = 0.0
     z: float = 0.0
+    residue_serial: int = 0
 
     @property
-    def residue_key(self) -> tuple[str, str, str, str]:
-        return (self.chain_id, self.resseq, self.icode, self.segid)
+    def residue_key(self) -> tuple[str, str, str, str, int]:
+        return (self.chain_id, self.resseq, self.icode, self.segid, self.residue_serial)
 
     def with_coordinates(self, xyz: Sequence[float]) -> "AtomSiteRecord":
         return replace(self, x=float(xyz[0]), y=float(xyz[1]), z=float(xyz[2]))
@@ -152,6 +153,83 @@ def _float_or(value: str, default: float) -> float:
         return default
 
 
+def _number_residues(
+    records: Sequence[AtomSiteRecord], breaks: Collection[int] = ()
+) -> list[AtomSiteRecord]:
+    """Give each residue its own ``residue_serial`` in file order.
+
+    A residue starts where the chain, number, insertion code, segment, record type
+    or mmCIF label_asym_id changes, at a PDB TER (``breaks`` holds the indices of
+    the records that follow one), or where the residue name changes outside
+    alternate locations.  A run that lists the same atom names two or more times
+    over (waters that all carry one number) is that many residues.  A number that
+    reappears after other residues with atoms of the same names (MD numbering
+    wrapped at 10000), or that an ATOM and a HETATM residue share, therefore names
+    different residues; a later block that only adds new atom names to an earlier
+    residue stays part of it.
+    """
+
+    def block_id(record: AtomSiteRecord) -> tuple:
+        return (record.chain_id, record.resseq, record.icode, record.segid, record.group_pdb,
+                record.label_asym_id)
+
+    blocks: list[list[AtomSiteRecord]] = []
+    for index, record in enumerate(records):
+        previous = blocks[-1][-1] if blocks else None
+        if previous is None or index in breaks or (
+            block_id(record) != block_id(previous)
+            or (record.resname != previous.resname and not record.altloc and not previous.altloc)
+        ):
+            blocks.append([record])
+        else:
+            blocks[-1].append(record)
+    blocks = [copy for block in blocks for copy in _repeated_copies(block)]
+
+    numbered: list[AtomSiteRecord] = []
+    seen: dict[tuple, tuple[int, set]] = {}
+    serial = -1
+    for block in blocks:
+        first = block[0]
+        ident = (*block_id(first), first.resname)
+        names = {(record.atom_name, record.altloc) for record in block}
+        earlier = seen.get(ident)
+        if earlier is not None and not earlier[1] & names:
+            # More atoms of an earlier residue (hydrogens appended at the end of the file).
+            block_serial = earlier[0]
+            earlier[1].update(names)
+        else:
+            serial += 1
+            block_serial = serial
+            seen[ident] = (serial, set(names))
+        numbered.extend(replace(record, residue_serial=block_serial) for record in block)
+    return numbered
+
+
+def _repeated_copies(block: list[AtomSiteRecord]) -> list[list[AtomSiteRecord]]:
+    """Split a block that is two or more copies of one list of distinct atom names."""
+
+    names = [(record.atom_name, record.altloc) for record in block]
+    size = names.index(names[0], 1) if names[0] in names[1:] else 0
+    if not size or (size == 1 and block[0].resname.upper() not in WATER_RES):
+        return [block]
+    unit = names[:size]
+    if len(set(unit)) != size or len(names) % size or any(
+        names[start : start + size] != unit for start in range(0, len(names), size)
+    ):
+        return [block]
+    return [block[start : start + size] for start in range(0, len(block), size)]
+
+
+def _biopython_residue_id(record: AtomSiteRecord) -> tuple[str, str, str, str]:
+    """The (chain, hetero flag, number, insertion code) Bio.PDB gives the record's residue."""
+
+    hetero = " "
+    if record.group_pdb.upper() == "HETATM":
+        resname = record.resname[:3]
+        hetero = "W" if resname in {"HOH", "WAT"} else f"H_{resname}"
+    return (record.chain_id, hetero, record.resseq, record.icode)
+
+
 def _coherent_altloc_records(
     records: Sequence[AtomSiteRecord],
 ) -> tuple[list[AtomSiteRecord], int]:
@@ -160,8 +238,8 @@ def _coherent_altloc_records(
     if not any(record.altloc.strip() for record in records):
         return list(records), 0
 
-    grouped: dict[tuple[str, str, str, str], list[AtomSiteRecord]] = {}
-    order: list[tuple[str, str, str, str]] = []
+    grouped: dict[tuple, list[AtomSiteRecord]] = {}
+    order: list[tuple] = []
     for record in records:
         key = record.residue_key
         if key not in grouped:
@@ -272,6 +350,9 @@ def read_mmcif_atom_sites(path: Path | str) -> list[AtomSiteRecord]:
         )
 
     records: list[AtomSiteRecord] = []
+    unnumbered: Optional[tuple] = None
+    unnumbered_start = 0
+    unnumbered_atoms: set[tuple[str, str]] = set()
     for idx in range(nrows):
         if models[idx] != first_model:
             continue
@@ -281,7 +362,18 @@ def read_mmcif_atom_sites(path: Path | str) -> list[AtomSiteRecord]:
         atom_name = _first_present(auth_atom[idx], label_atom[idx], default=element[idx])
         resname = _first_present(auth_comp[idx], label_comp[idx], default="UNK")
         chain = _first_present(auth_asym[idx], label_asym[idx], default="_")
-        resseq = _first_present(auth_seq[idx], label_seq[idx], default=str(idx + 1))
+        resseq = _first_present(auth_seq[idx], label_seq[idx])
+        if resseq:
+            unnumbered = None
+        else:
+            # Without auth_seq_id, non-polymer rows have label_seq_id "." only: one
+            # residue runs while chain, name and entity stay and no atom repeats.
+            group = (chain, resname, label_asym[idx], label_entity[idx])
+            atom = (atom_name, altloc[idx])
+            if group != unnumbered or atom in unnumbered_atoms:
+                unnumbered, unnumbered_start, unnumbered_atoms = group, idx, set()
+            unnumbered_atoms.add(atom)
+            resseq = str(unnumbered_start + 1)
         parsed_occ = parsed_occupancy(occupancies[idx])
         occupancy_known = parsed_occ is not None
         record = AtomSiteRecord(
@@ -297,9 +389,9 @@ def read_mmcif_atom_sites(path: Path | str) -> list[AtomSiteRecord]:
             bfactor=_float_or(bfactors[idx], 0.0),
             occupancy_known=occupancy_known,
             formal_charge=charges[idx] if _present(charges[idx]) else ".",
-            label_atom_id=label_atom[idx].strip() or atom_name.strip(),
-            label_comp_id=label_comp[idx].strip() or resname.strip(),
-            label_asym_id=label_asym[idx].strip() or chain.strip(),
+            label_atom_id=label_atom[idx].strip() if _present(label_atom[idx]) else atom_name.strip(),
+            label_comp_id=label_comp[idx].strip() if _present(label_comp[idx]) else resname.strip(),
+            label_asym_id=label_asym[idx].strip() if _present(label_asym[idx]) else chain.strip(),
             label_entity_id=label_entity[idx] if _present(label_entity[idx]) else "1",
             label_seq_id=label_seq[idx] if _present(label_seq[idx]) else ".",
             x=xyz[0],
@@ -310,7 +402,7 @@ def read_mmcif_atom_sites(path: Path | str) -> list[AtomSiteRecord]:
             raise ValueError(f"Missing type_symbol in mmCIF atom_site row {idx + 1}: {path}")
         records.append(record)
 
-    records, removed = _coherent_altloc_records(records)
+    records, removed = _coherent_altloc_records(_number_residues(records))
     if removed:
         logger.warning(
             "mmCIF input %s contained alternate locations; retained one coherent "
@@ -410,8 +502,12 @@ def read_pdb_atom_sites(
     nonstandard = False
     in_first_model = True
     saw_model = False
+    chain_breaks: set[int] = set()
     with path.open("r", encoding="utf-8", errors="replace") as handle:
         for line_number, line in enumerate(handle, start=1):
+            if line.startswith("TER") and in_first_model:
+                chain_breaks.add(len(records))
+                continue
             if line.startswith("MODEL"):
                 if saw_model:
                     in_first_model = False
@@ -516,7 +612,7 @@ def read_pdb_atom_sites(
             )
     if not records:
         raise ValueError(f"No ATOM/HETATM records found in PDB file: {path}")
-    records, removed = _coherent_altloc_records(records)
+    records, removed = _coherent_altloc_records(_number_residues(records, chain_breaks))
     if removed:
         nonstandard = True
         if warn_altloc:
@@ -550,12 +646,18 @@ def pdb_requires_normalization(path: Path | str) -> bool:
         if "No ATOM/HETATM records" in str(exc):
             return False
         raise
-    nres = len(dict.fromkeys(record.residue_key for record in records))
+    first_records: dict[tuple, AtomSiteRecord] = {}
+    for record in records:
+        first_records.setdefault(record.residue_key, record)
+    nres = len(first_records)
     atom_keys = [(record.residue_key, record.atom_name.strip()) for record in records]
     has_duplicate_names = len(atom_keys) != len(set(atom_keys))
+    # Bio.PDB would merge distinct residues that share chain, number and hetero flag.
+    merged_by_biopython = len({_biopython_residue_id(r) for r in first_records.values()}) < nres
     return (
         nonstandard
         or has_duplicate_names
+        or merged_by_biopython
         or nres >= 10_000
         or len(records) >= 99_999
     )
@@ -637,27 +739,45 @@ def _internal_atom_serial(atom_index: int) -> int:
 
 
 def _original_residue_map(
-    residue_order: Sequence[tuple[str, str, str, str]],
-) -> Optional[dict[tuple[str, str, str, str], tuple[str, int, str]]]:
+    residue_order: Sequence[tuple],
+    first_records: dict[tuple, AtomSiteRecord],
+) -> Optional[dict[tuple, tuple[str, int, str]]]:
     """Map residues to their own chain, number and insertion code when these fit the
-    PDB columns and stay unique; otherwise return None."""
+    PDB columns; otherwise return None.  A later residue that Bio.PDB would merge with
+    an earlier one (MD numbering wrapped at 10000) gets the first free insertion code
+    A-Z, so that it keeps its chain and number."""
 
-    residue_map: dict[tuple[str, str, str, str], tuple[str, int, str]] = {}
-    seen: set[tuple[str, int, str]] = set()
+    residue_map: dict[tuple, tuple[str, int, str]] = {}
+    seen: set[tuple[str, str, str, str]] = set()
     for key in residue_order:
-        chain, resseq, icode, _segid = key
+        chain, resseq, icode = key[0], key[1], key[2]
         try:
             number = int(resseq)
         except ValueError:
             return None
         if len(chain) > 1 or len(icode) > 1 or not -999 <= number <= 9999:
             return None
-        ident = (chain, number, icode)
+        ident = _biopython_residue_id(first_records[key])
         if ident in seen:
-            return None
+            free = [code for code in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if (*ident[:3], code) not in seen]
+            if icode or not free:
+                return None
+            icode = free[0]
+            ident = (*ident[:3], icode)
         seen.add(ident)
-        residue_map[key] = ident
+        residue_map[key] = (chain, number, icode)
     return residue_map
+
+
+def _pdb_real_field(value: float) -> str:
+    """Format an occupancy or B-factor in its six PDB columns, with fewer decimals
+    (then clamped) when ``%6.2f`` would overflow them."""
+
+    for decimals in (2, 1, 0):
+        field = f"{value:6.{decimals}f}"
+        if len(field) <= 6:
+            return field
+    return f"{min(max(value, -99_999.0), 999_999.0):6.0f}"
 
 
 def write_internal_pdb(
@@ -665,27 +785,63 @@ def write_internal_pdb(
     path: Path | str,
     *,
     keep_residue_ids: bool = False,
-) -> None:
+) -> list[AtomSiteRecord]:
     """Write records using safe one-character chains and four-digit residue IDs.
 
     With ``keep_residue_ids``, residues keep their own chain, number and insertion
-    code when all of them fit the PDB columns and stay unique, so that output PDB
-    files keep the input numbering; otherwise residues are renumbered.
+    code when all of them fit the PDB columns (see ``_original_residue_map``), so that
+    output PDB files keep the input numbering; otherwise residues are renumbered.
+
+    Records are written chain by chain and residue by residue, the order in which
+    Bio.PDB returns the atoms; that order is returned.
     """
 
     path = Path(path)
-    residue_order = list(dict.fromkeys(record.residue_key for record in records))
+    first_records: dict[tuple, AtomSiteRecord] = {}
+    for record in records:
+        first_records.setdefault(record.residue_key, record)
+    residue_order = list(first_records)
+    too_many = ValueError(
+        f"Structure has {len(residue_order)} residues; internal PDB bridge supports "
+        f"at most {_MAX_RESIDUES:,}."
+    )
     if len(residue_order) > _MAX_RESIDUES:
-        raise ValueError(
-            f"Structure has {len(residue_order)} residues; internal PDB bridge supports "
-            f"at most {_MAX_RESIDUES:,}."
-        )
-    residue_map = _original_residue_map(residue_order) if keep_residue_ids else None
+        raise too_many
+    residue_map = _original_residue_map(residue_order, first_records) if keep_residue_ids else None
     if residue_map is None:
-        residue_map = {
-            key: (_CHAIN_IDS[index // 9999], index % 9999 + 1, "")
-            for index, key in enumerate(residue_order)
-        }
+        # A chain that fits in the 9,999 numbers left in the current internal chain stays
+        # in it; one that would cross the boundary starts the next internal chain, so its
+        # peptide bonds stay within one chain.
+        runs: list[list[tuple]] = []
+        for key in residue_order:
+            if runs and (runs[-1][0][0], runs[-1][0][3]) == (key[0], key[3]):
+                runs[-1].append(key)
+            else:
+                runs.append([key])
+        residue_map = {}
+        chain_index = count = 0
+        for run in runs:
+            if count and count + len(run) > 9999 and len(run) <= 9999:
+                chain_index, count = chain_index + 1, 0
+            for key in run:
+                if count == 9999:
+                    chain_index, count = chain_index + 1, 0
+                if chain_index >= len(_CHAIN_IDS):
+                    raise too_many
+                residue_map[key] = (_CHAIN_IDS[chain_index], count + 1, "")
+                count += 1
+
+    chain_rank: dict[str, int] = {}
+    for key in residue_order:
+        chain_rank.setdefault(residue_map[key][0], len(chain_rank))
+    residue_rank = {key: index for index, key in enumerate(residue_order)}
+    records = sorted(
+        records,
+        key=lambda record: (
+            chain_rank[residue_map[record.residue_key][0]],
+            residue_rank[record.residue_key],
+        ),
+    )
 
     internal_atom_names = _internal_atom_names(records)
     lines: list[str] = []
@@ -709,11 +865,12 @@ def write_internal_pdb(
         lines.append(
             f"{record_name}{serial:5d} {atom_field}{' ':1}{resname:>3} {chain:1}{resseq:4d}{icode:1}   "
             f"{record.x:8.3f}{record.y:8.3f}{record.z:8.3f}"
-            f"{record.occupancy:6.2f}{record.bfactor:6.2f}          "
+            f"{_pdb_real_field(record.occupancy)}{_pdb_real_field(record.bfactor)}          "
             f"{record.element:>2s}{_formal_charge_to_pdb(record.formal_charge)}\n"
         )
     lines.append("END\n")
     path.write_text("".join(lines), encoding="utf-8")
+    return records
 
 
 def normalize_structure_to_pdb(
@@ -749,7 +906,7 @@ def normalize_structure_to_pdb(
     internal = tmp_dir / f"{source.stem}.pdb"
     try:
         # PDB input keeps its residue numbers in the output PDB when they fit.
-        write_internal_pdb(records, internal, keep_residue_ids=source_format == "pdb")
+        records = write_internal_pdb(records, internal, keep_residue_ids=source_format == "pdb")
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
@@ -791,7 +948,7 @@ def attach_template_metadata(structure: Any, template: CoordinateTemplate) -> No
 def residue_auth_identity(residue: Any) -> tuple[str, str, str, str]:
     """Return original chain, residue number, insertion code, and residue name."""
 
-    chain = str(residue.xtra.get("p2r_auth_chain", residue.get_parent().id or ""))
+    chain = str(residue.xtra.get("p2r_auth_chain", residue.get_parent().id or "")).strip()
     resseq = str(residue.xtra.get("p2r_auth_resseq", residue.id[1]))
     icode = str(residue.xtra.get("p2r_auth_icode", residue.id[2] or "")).strip()
     resname = str(residue.xtra.get("p2r_auth_resname", residue.get_resname()))
@@ -1249,22 +1406,46 @@ def write_pdb_as_mmcif(
     )
 
 
+def companion_cif_path(pdb_path: Path | str) -> Path:
+    """The mmCIF companion of an output path: ``model.pdb`` -> ``model.cif``; an output
+    named ``.cif``/``.mmcif`` is its own companion; other names get ``.cif`` appended."""
+
+    pdb_path = Path(pdb_path)
+    if is_cif_path(pdb_path):
+        return pdb_path
+    if pdb_path.suffix.lower() == ".pdb":
+        return pdb_path.with_suffix(".cif")
+    return pdb_path.with_name(pdb_path.name + ".cif")
+
+
 def register_output_template_and_write_cif(
     pdb_path: Path | str,
     template: Optional[CoordinateTemplate],
 ) -> Optional[Path]:
-    """Register an internal PDB output and write its public mmCIF companion."""
+    """Register an internal PDB output and write its public mmCIF companion.
+
+    An output requested as ``.cif``/``.mmcif`` is rewritten as mmCIF in place (from
+    the PDB records when no template is retained); only a separate companion file
+    is returned.  No other file is removed.
+    """
 
     pdb_path = Path(pdb_path)
-    out_cif = pdb_path.with_suffix(".cif")
+    out_cif = companion_cif_path(pdb_path)
     if template is None:
         unregister_coordinate_template(pdb_path)
-        out_cif.unlink(missing_ok=True)
-        return None
+        if out_cif != pdb_path:
+            return None
+        records, _ = read_pdb_atom_sites(pdb_path, warn_altloc=False)
+        template = CoordinateTemplate(
+            records=tuple(records),
+            source_path=pdb_path,
+            source_format="pdb",
+            reason="mmCIF output",
+        )
     try:
         write_pdb_as_mmcif(pdb_path, template, out_cif)
     except BaseException:
         unregister_coordinate_template(pdb_path)
         raise
     register_coordinate_template(pdb_path, template)
-    return out_cif
+    return out_cif if out_cif != pdb_path else None

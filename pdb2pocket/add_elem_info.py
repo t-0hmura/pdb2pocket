@@ -73,8 +73,16 @@ def _symbol_from_aligned_atom_name(atom_name: str) -> Optional[str]:
         return _normalize_symbol(raw.lstrip()[:1])
     if raw[0].isdigit():
         return _normalize_symbol(raw.lstrip("0123456789")[:1])
-    # Four-character hydrogen names start in column 13 (HG11 is H, not Hg).
-    if raw[0] in "Hh" and not any(ch.isspace() for ch in raw):
+    name = raw.rstrip()
+    # Four-character names start in column 13 whatever the element: CAA1 is C, not Ca,
+    # and HG11 is H, not Hg; CL12 and BR12 stay halogens.  A left-aligned
+    # three-character H name (HO1) is H too.
+    if len(name) == 4 and not any(ch.isspace() for ch in name):
+        if name[:2].upper() in {"CL", "BR"}:
+            return name[:2].capitalize()
+        if name[0].upper() in "CNOHSP":
+            return name[0].upper()
+    if len(name) == 3 and name[0] in "Hh" and not any(ch.isspace() for ch in name):
         return "H"
     return _normalize_symbol(raw[:2])
 
@@ -175,16 +183,30 @@ def guess_element(atom_name: str, resname: str, _is_het: bool = False) -> Option
 def pdb_decimal_overflow_shifts(line: str) -> tuple[int, int]:
     """Return atom-serial and residue-number decimal overflow widths."""
 
+    def residue_shift_for(serial_shift: int) -> int:
+        overflow_end = 26 + serial_shift
+        if overflow_end < len(line) and line[overflow_end].isdigit():
+            while overflow_end < len(line) and line[overflow_end].isdigit():
+                overflow_end += 1
+            overflow_value = line[22 + serial_shift : overflow_end].strip()
+            # More than four characters, sign included (-1000 overflows too).
+            if re.fullmatch(r"[-+]?\d+", overflow_value) and len(overflow_value) > 4:
+                return overflow_end - (26 + serial_shift)
+        return 0
+
+    def coordinates_at(shift: int) -> bool:
+        return all(len(line) > 34 + k + shift and line[34 + k + shift] == "." for k in (0, 8, 16))
+
     serial_shift = 0
     while 11 + serial_shift < len(line) and line[11 + serial_shift].isdigit():
         serial_shift += 1
-    residue_shift = 0
-    overflow_end = 26 + serial_shift
-    if overflow_end < len(line) and line[overflow_end].isdigit():
-        while overflow_end < len(line) and line[overflow_end].isdigit():
-            overflow_end += 1
-        overflow_value = line[22 + serial_shift : overflow_end].strip()
-        if re.fullmatch(r"[-+]?\d{5,}", overflow_value):
-            residue_shift = overflow_end - (26 + serial_shift)
+    residue_shift = residue_shift_for(serial_shift)
+    # A six-digit serial may also fill column 12 without shifting the rest, or be
+    # followed by a digit-led atom name (1HH1): the coordinates' decimal points
+    # tell how far the columns really moved.
+    if serial_shift and not coordinates_at(serial_shift + residue_shift):
+        for shift in range(serial_shift - 1, -1, -1):
+            if coordinates_at(shift + residue_shift_for(shift)):
+                return shift, residue_shift_for(shift)
     return serial_shift, residue_shift
 

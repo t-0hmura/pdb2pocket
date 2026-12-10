@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import re
 import sys
 
 import click
@@ -77,8 +78,13 @@ def echo(message=None, *, err: bool = False, raw_path: bool = False) -> None:
         return
     if not raw_path and message is not None and _base_dir is not None and isinstance(message, str):
         bd = str(_base_dir)
-        if bd in message:
-            message = message.replace(bd + "/", "").replace(bd, ".")
+        if bd in message and bd != "/":
+            # Whole path components only: /work/job_out is not under /work/job.
+            message = re.sub(
+                r"(?<![\w.\-])" + re.escape(bd) + r"(/|(?![\w.\-]))",
+                lambda match: "" if match.group(1) == "/" else ".",
+                message,
+            )
     if isinstance(message, str):
         first_visible = next((line.strip() for line in message.splitlines() if line.strip()), "")
         if (

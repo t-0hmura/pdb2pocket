@@ -72,11 +72,22 @@ def _has_help_or_version_request(argv: list[str]) -> bool:
 
 
 def _emit_start_header(ctx: click.Context) -> None:
-    if _has_help_or_version_request(sys.argv):
+    # The arguments of this invocation, with option names normalized (--HELP is
+    # --help); also right when cli.main() is called from Python.
+    raw_args = ctx.meta.get("pdb2pocket.cli.raw_args")
+    args = list(raw_args) if raw_args is not None else sys.argv[1:]
+    if _has_help_or_version_request([_PROG_NAME, *args]):
         return
     echo(f"{_PROG_NAME} ver. {__version__}\n")
     if verbose_level() >= 2:
-        echo(f"[command] {_quoted_argv(sys.argv)}", raw_path=True)
+        argv = sys.argv
+        argv0 = Path(sys.argv[0]) if sys.argv else Path()
+        ours = argv0.name in _CONSOLE_SCRIPT_NAMES or (
+            argv0.name == "__main__.py" and argv0.parent.name == _PROG_NAME
+        )
+        if raw_args is not None and not ours:
+            argv = [_PROG_NAME, *args]
+        echo(f"[command] {_quoted_argv(argv)}", raw_path=True)
     echo("")
 
 
@@ -140,6 +151,7 @@ def _show_advanced_subcommand_help(
             opt.hidden = False
             restored.append(opt)
     try:
+        set_console_gating(False)  # help prints in full, also after -v 0
         echo(ctx.command.get_help(ctx))
     finally:
         for opt in restored:
