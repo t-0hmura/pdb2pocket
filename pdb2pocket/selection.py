@@ -78,7 +78,7 @@ TIER_NAMES = {
 # Residues that can carry a charge, whatever their protonation state; amino acids
 # with a nonzero charge in the residue table and charged ions also count.
 CHARGEABLE_RESNAMES = {"ASP", "ASH", "GLU", "GLH", "LYS", "LYN", "ARG", "ARN",
-                       "HIS", "HID", "HIE", "HIP"}
+                       "HIS", "HID", "HIE", "HIP", "DHI"}
 
 
 @dataclass(frozen=True)
@@ -151,8 +151,8 @@ def _his_is_cationic(res: PDB.Residue.Residue) -> bool:
 def _charged_groups(res: PDB.Residue.Residue) -> List[Tuple[int, List[PDB.Atom.Atom]]]:
     """Return the charged groups of a residue as (sign, atoms).
 
-    Side chains of the residues in ANIONIC_ATOMS / CATIONIC_ATOMS, HIP and a HIS with
-    H on both ring N (or with no H atoms at all), and the C-terminal carboxylate
+    Side chains of the residues in ANIONIC_ATOMS / CATIONIC_ATOMS, HIP and a HIS or DHI
+    with H on both ring N (or with no H atoms at all), and the C-terminal carboxylate
     (O and OXT of a residue that has OXT). HID, HIE and a HIS with one ring H are neutral.
     """
     name = standard_resname(res)
@@ -161,7 +161,7 @@ def _charged_groups(res: PDB.Residue.Residue) -> List[Tuple[int, List[PDB.Atom.A
         groups.append((-1, [a for a in res if a.get_name() in ANIONIC_ATOMS[name]]))
     elif name in CATIONIC_ATOMS:
         groups.append((1, [a for a in res if a.get_name() in CATIONIC_ATOMS[name]]))
-    elif name == "HIS" and _his_is_cationic(res):
+    elif name in ("HIS", "DHI") and _his_is_cationic(res):
         groups.append((1, [a for a in res if a.get_name() in HIS_RING_N]))
     if any(a.get_name() == "OXT" for a in res):
         groups.append((-1, [a for a in res if a.get_name() in C_TERMINAL_ATOMS]))
@@ -204,9 +204,14 @@ def classify_residues(
     include_h2o: bool,
     *,
     amino_acids: Mapping[str, int] = AMINO_ACIDS,
+    kept_atoms: Optional[Sequence[PDB.Atom.Atom]] = None,
+    exclude_ids: Iterable[Tuple] = (),
 ) -> Tuple[Dict[Hashable, Unit], List[Tuple[Tuple, Unit]]]:
     """
     Apply the rules to one structure.
+
+    ``kept_atoms`` (the atoms of a built model) replaces the centers and the units chosen
+    here as the partners of the ``fill_candidates``, and ``exclude_ids`` are never candidates.
 
     Returns
     -------
@@ -305,13 +310,17 @@ def classify_residues(
         return unit
 
     def peptide_atoms(unit: PeptideUnit) -> List[PDB.Atom.Atom]:
-        """Heavy atoms the unit keeps, without those of centers."""
+        """Heavy atoms the unit keeps, without those of centers (an end cap is kept whole)."""
         out: List[PDB.Atom.Atom] = []
         for fid, names in ((unit.n_side, PEPTIDE_N_SIDE if unit.c_side is not None else C_TERMINAL_GROUP),
                            (unit.c_side, PEPTIDE_C_SIDE)):
             if fid is None or fid in center_ids:
                 continue
-            out += [a for a in structure[fid[1]][fid[2]].child_dict[fid[3]] if a.get_name() in names]
+            res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+            if standard_resname(res) in CAP_RESNAMES:
+                out += _heavy(res)
+            else:
+                out += [a for a in res if a.get_name() in names]
         return out
 
     units: Dict[Hashable, Unit] = {}
@@ -320,6 +329,8 @@ def classify_residues(
         """Add a unit; one already chosen keeps its class unless the new one is first sphere."""
         seen = units.get(uid)
         if seen is None or unit.sphere < seen.sphere:
+            if seen is not None:
+                unit.charged = unit.charged or seen.charged  # a salt-bridging terminal group stays chargeable
             units[uid] = unit
         elif unit.sphere == seen.sphere:
             seen.polar = seen.polar or unit.polar
@@ -373,14 +384,15 @@ def classify_residues(
             for atom in _within(ns, charged, SALT_BRIDGE_CUTOFF):
                 other = atom.get_parent()
                 ofid = other.get_full_id()
-                if ofid in center_ids or ofid in units:
+                if ofid in center_ids or ofid == fid:
                     continue
                 for osign, ocharged in _charged_groups(other):
                     if osign != -sign or not any(atom is a for a in ocharged):
                         continue
+                    # A C-terminal carboxylate counts even when the side chain of its residue is chosen.
                     if is_main_chain(atom):
                         add_peptide(peptide_of(atom), 2, True, "salt bridge", charged=True)
-                    else:
+                    elif ofid not in units:
                         units[ofid] = Unit(sphere=2, polar=True, distance=distance(other),
                                            reason="salt bridge", charged=True)
                     break
@@ -442,19 +454,23 @@ def classify_residues(
 
     # Candidates for --min-atoms: hydrogen-bond partners of the kept N/O first (side chains
     # and waters), then the residues nearest to the centers.
-    selected_np = list(center_np)
-    for uid in units:
-        if isinstance(uid, PeptideUnit):
-            selected_np += _polar(peptide_atoms(uid))
-        else:
-            selected_np += _polar(side_atoms(structure[uid[1]][uid[2]].child_dict[uid[3]]))
+    if kept_atoms is not None:
+        selected_np = _polar(kept_atoms)
+    else:
+        selected_np = list(center_np)
+        for uid in units:
+            if isinstance(uid, PeptideUnit):
+                selected_np += _polar(peptide_atoms(uid))
+            else:
+                selected_np += _polar(side_atoms(structure[uid[1]][uid[2]].child_dict[uid[3]]))
+    exclude = set(exclude_ids)
     hbond: Dict[Tuple, Unit] = {}
     for atom in _within(ns, selected_np, HBOND_CUTOFF):
         if _element(atom) not in ("N", "O") or is_main_chain(atom):
             continue
         res = atom.get_parent()
         fid = res.get_full_id()
-        if fid in center_ids or fid in units or fid in hbond:
+        if fid in center_ids or fid in units or fid in hbond or fid in exclude:
             continue
         if is_water(res) and not include_h2o:
             continue
@@ -462,7 +478,7 @@ def classify_residues(
     nearest: Dict[Tuple, Unit] = {}
     for res in structure.get_residues():
         fid = res.get_full_id()
-        if fid in center_ids or fid in units or fid in hbond or is_water(res):
+        if fid in center_ids or fid in units or fid in hbond or fid in exclude or is_water(res):
             continue
         if fid[1] != center_residues[0].get_full_id()[1]:
             continue
@@ -476,10 +492,12 @@ def classify_residues(
 
 def fit_atom_range(
     units: Mapping[Tuple, Unit],
-    fill_candidates: Sequence[Tuple[Tuple, Unit]],
+    fill_candidates: Sequence[Tuple[Tuple, Unit]] | Callable[[Set[Tuple]], Sequence[Tuple[Tuple, Unit]]],
     count_atoms: Callable[[Set[Tuple]], int],
     max_atoms: int,
     min_atoms: int,
+    *,
+    count_kept: Optional[Callable[[Set[Tuple]], int]] = None,
 ) -> Tuple[Set[Tuple], int, List[Tuple[Tuple, Unit]], List[Tuple[Tuple, Unit]]]:
     """
     Fit the selection to the atom range.
@@ -492,10 +510,13 @@ def fit_atom_range(
     the farthest from the centers first; a removed unit that a kept residue brings back
     stays in the model and is not reported. Below ``min_atoms``, also after removals,
     ``fill_candidates`` are added in order until the first one that would take the model
-    over ``max_atoms``.
+    over ``max_atoms``; ``fill_candidates`` may be a function of the kept unit ids.
+    ``count_kept(unit_ids)`` counts the input atoms of the model without cap hydrogens
+    (default ``count_atoms``): a unit that leaves it unchanged is already in the model.
 
     Returns (unit_ids, n_atoms, removed, added).
     """
+    count_kept = count_kept or count_atoms
     current: Set[Tuple] = set(units)
     n_atoms = count_atoms(current)
     removed: List[Tuple[Tuple, Unit]] = []
@@ -511,16 +532,23 @@ def fit_atom_range(
                 break
         # A removed unit that a kept residue brings back (a disulfide partner, a
         # --selected-resn residue) is still in the model: keep it and do not report it.
-        back = {fid for fid, _ in removed if count_atoms(current | {fid}) == n_atoms}
+        n_kept = count_kept(current)
+        back = {fid for fid, _ in removed if count_kept(current | {fid}) == n_kept}
         current |= back
         removed = [(fid, unit) for fid, unit in removed if fid not in back]
     if n_atoms < min_atoms:
+        if callable(fill_candidates):
+            fill_candidates = fill_candidates(current)
+        n_kept = count_kept(current)
         for fid, unit in fill_candidates:
             trial = current | {fid}
             n_trial = count_atoms(trial)
             if n_trial > max_atoms:
                 break  # stop at the first candidate that does not fit; later ones are farther
-            current, n_atoms = trial, n_trial
+            n_trial_kept = count_kept(trial)
+            if n_trial_kept == n_kept:
+                continue  # already in the model (a disulfide partner of a kept residue)
+            current, n_atoms, n_kept = trial, n_trial, n_trial_kept
             added.append((fid, unit))
             if n_atoms >= min_atoms:
                 break
