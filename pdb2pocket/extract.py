@@ -4,7 +4,7 @@ Automated active-site model extraction from protein-substrate complexes.
 Example:
     pdb2pocket -i complex.pdb -c '123' -o model.pdb -l=-3
 
-``--selection radius`` is the selection of ``pdb2reaction extract`` 0.10.0;
+``--selection radius`` is based on the selection of ``pdb2reaction extract`` 0.10.0;
 ``--selection rule`` (default) is defined in ``pdb2pocket.selection``.
 """
 
@@ -1100,8 +1100,7 @@ def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, report
     """
     Ensure that if a selected PRO/HYP is not at the N-terminus, the immediately
     preceding (N-side) amino-acid residue is also selected. With ``repeat``, a PRO/HYP
-    added this way brings its own preceding residue too (rule selection); without it,
-    one pass as in pdb2reaction extract 0.10.0 (radius selection).
+    added this way brings its own preceding residue too; without it, one pass.
 
     Notes
     -----

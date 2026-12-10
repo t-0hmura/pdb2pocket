@@ -399,10 +399,11 @@ def test_blank_chain_ion_tag_has_no_chain_separator(tmp_path):
 
 
 def test_labels_use_the_input_chain_and_numbers_for_mmcif(tmp_path, capsys):
-    src = _cif(tmp_path / "in.cif", [("HETATM", "C1", "ONE", 500, (0.0, 0.0, 0.0), "C", "B"),
+    # The kept atom is N, so the cut stays uncapped and is reported (a kept C would get a cap H).
+    src = _cif(tmp_path / "in.cif", [("HETATM", "N1", "ONE", 500, (0.0, 0.0, 0.0), "N", "B"),
                                      ("HETATM", "C2", "TWO", 501, (1.45, 0.0, 0.0), "C", "B")])
     result = extract_api([str(src)], "B:ONE:500", [str(tmp_path / "model.pdb")], radius=0.0, selection="radius")
-    assert result["uncapped_boundaries"] == [{"kept": "B:ONE:500:C1", "removed": "B:TWO:501:C2", "distance": 1.45}]
+    assert result["uncapped_boundaries"] == [{"kept": "B:ONE:500:N1", "removed": "B:TWO:501:C2", "distance": 1.45}]
     assert "Center residues matched: resseq [500]" in capsys.readouterr().out
 
 
