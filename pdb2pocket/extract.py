@@ -1,0 +1,2173 @@
+"""
+Automated active-site model extraction from protein-substrate complexes.
+
+Example:
+    pdb2pocket -i complex.pdb -c '123' -o model.pdb -l=-3
+
+Port of ``pdb2reaction extract`` (pdb2reaction 0.10.0).
+"""
+
+from __future__ import annotations
+
+import argparse
+import io as _io
+import os
+import time
+from pathlib import Path
+import re
+from typing import Dict, List, Set, Tuple, Iterable, Any, Optional, Sequence, Mapping
+
+import click
+import numpy as np
+from Bio import PDB
+from Bio.PDB import NeighborSearch
+
+from pdb2pocket.cli import ExtractCommand, configure_cli
+from pdb2pocket.structure_formats import (
+    CIF_SUFFIXES,
+    attach_template_metadata,
+    coordinate_template_for,
+    register_output_template_and_write_cif,
+    residue_auth_identity,
+    restore_pdb_terminal_resnames,
+    standard_resname,
+    template_from_selected_structure,
+)
+
+# Compatibility re-exports from the leaf charge/data modules.
+from pdb2pocket.residue_data import (
+    AMINO_ACIDS,
+    C_TERMINAL_RESNAMES,
+    ION,
+    N_TERMINAL_RESNAMES,
+    ResidueKey,
+    WATER_RES,
+)
+from pdb2pocket.charge import (
+    _echo_warning,
+    _fmt_fid,
+    _fmt_res_id,
+    _format_echo_message,
+    _parse_ligand_charge_option,
+    _residue_key_from_fid,
+    _residue_key_from_res,
+    _sorted_fids_by_file_order,
+    compute_charge_summary,
+)
+from pdb2pocket.utils import _echo_info, log_charge_summary, lossless_int
+
+# Public API
+__all__ = ["extract", "extract_api"]
+
+
+BACKBONE_ATOMS: Set[str] = {
+    "N", "C", "O", "CA", "OXT",
+    "H", "H1", "H2", "H3", "HN", "HA", "HA2", "HA3",
+}
+# When --exclude-backbone true, remove the full main-chain set:
+BACKBONE_ALL: Set[str] = BACKBONE_ATOMS
+
+
+DISULFIDE_CUTOFF = 2.5   # Å Sγ–Sγ (SG–SG)
+EXACT_EPS = 1e-3         # Å tolerance for exact match
+
+# pysisyphus.constants.BOHR2ANG and the pysisyphus.elem_data.COVALENT_RADII
+# values (bohr) of the nonmetals below; no other element is looked up.
+BOHR2ANG = 0.529177210544
+COVALENT_RADII = {
+    "h": 0.7561, "b": 1.5874, "c": 1.4362, "n": 1.3417, "o": 1.2472,
+    "f": 1.0771, "si": 2.0976, "p": 2.022, "s": 1.9842, "cl": 1.9275,
+    "as": 2.2488, "se": 2.2677, "br": 2.2677, "i": 2.6267,
+}
+
+_COVALENT_NONMETALS = frozenset(
+    {"H", "B", "C", "N", "O", "F", "SI", "P", "S", "CL", "AS", "SE", "BR", "I"}
+)
+_COVALENT_RADII_ANG = {
+    element.upper(): float(radius) * BOHR2ANG
+    for element, radius in COVALENT_RADII.items()
+    if float(radius) > 0.0
+}
+_BOUNDARY_BOND_SCALE = 1.20 * (1.0 - 0.05)
+_MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
+    _COVALENT_RADII_ANG[element]
+    for element in _COVALENT_NONMETALS
+    if element in _COVALENT_RADII_ANG
+)
+
+
+@click.command(
+    name="pdb2pocket",
+    cls=ExtractCommand,
+    help=(
+        "Extract an active site model around extraction centers (from PDB/mmCIF or "
+        "residue IDs/names), with biochemically aware truncation and optional "
+        "cap hydrogens; mmCIF inputs also produce mmCIF outputs."
+    ),
+    context_settings={
+        "help_option_names": ["-h", "--help"],
+        "ignore_unknown_options": True,
+        "allow_extra_args": True,
+    },
+)
+@click.option(
+    "-i", "--input", "complex_pdb",
+    type=str, multiple=True, required=True,
+    help=(
+        "Protein-substrate complex PDB/mmCIF file(s). Multiple files may be given space-separated "
+        "after one -i or by repeating -i. PDBs whose residue or atom numbers overflow the "
+        "fixed PDB columns are also accepted. "
+        "Multiple inputs must have identical atom counts and ordering."
+    ),
+)
+@click.option(
+    "-c", "--center", "substrate_pdb",
+    type=str, required=True,
+    help=(
+        "Centers (normally substrate + catalytic residues): a PDB/mmCIF path, a comma/space-separated residue-ID list "
+        "like '123,124' or 'A:123,B:456' (insertion codes supported), "
+        "a residue-name list like 'GPP,SAM', or a chain-qualified name like "
+        "'A:SAM' (all matches in chain A) / 'A:SAM:123' (one residue). "
+        "Each match starts radius expansion."
+    ),
+)
+@click.option(
+    "-o", "--output", "output_pdb",
+    type=str, multiple=True, default=(),
+    help=(
+        "Output PDB path(s). For mmCIF or oversized-PDB input, a .cif companion with "
+        "the original chain/residue IDs is written automatically. One path creates multi-MODEL "
+        "output; N paths create one output per input."
+    ),
+)
+@click.option(
+    "-r", "--radius",
+    type=click.FloatRange(min=0.0), default=2.6, show_default=True,
+    help=(
+        "Cutoff (angstrom) around center atoms for active-site inclusion. "
+        "0 disables radius-based expansion."
+    ),
+)
+@click.option(
+    "--radius-het2het",
+    type=click.FloatRange(min=0.0), default=0, show_default=True,
+    help="Cutoff (angstrom) for center heteroatom (non-C/H) to neighbor heteroatom proximity. 0 is treated as 0.001 angstrom (effectively off).",
+)
+@click.option(
+    "--include-h2o/--no-include-h2o",
+    "include_h2o",
+    default=True, show_default=True,
+    help="Include waters (HOH/WAT/H2O/DOD/TIP/TIP3/SOL).",
+)
+@click.option(
+    "--exclude-backbone/--no-exclude-backbone",
+    default=False, show_default=True,
+    help=(
+        "Delete main-chain atoms from amino acids; only the main chain between "
+        "peptide-bonded extraction centers is kept."
+    ),
+)
+@click.option(
+    "--add-linkh/--no-add-linkh",
+    "add_linkh",
+    default=True, show_default=True,
+    help="Add cap hydrogens (carbon boundaries only) at 1.09 angstrom along cut-bond directions.",
+)
+@click.option(
+    "--selected-resn",
+    type=str, default="",
+    help="Residue IDs/names to force-include without radius expansion; chain-qualified A:SAM is supported.",
+)
+@click.option(
+    "--modified-residue",
+    type=str, default="",
+    help=(
+        "Comma-separated residue names to treat as amino acids for backbone "
+        "truncation and charge assignment. NAME:charge adds or overrides the "
+        "nominal charge; bare NAME defaults to 0. "
+        "Examples: 'HD1,HD2,HD3' or 'HD1:0,SEP:-2'."
+    ),
+)
+@click.option(
+    "-l",
+    "--ligand-charge",
+    type=str, default=None,
+    help="Total ligand charge (number) or per-resname mapping like 'GPP:-3,SAM:1'.",
+)
+@click.option(
+    "--out-json/--no-out-json",
+    "out_json",
+    default=False,
+    show_default=True,
+    help="Write result.json next to the output PDB.",
+)
+@click.pass_context
+def cli(
+    ctx: click.Context,
+    complex_pdb: Sequence[str],
+    substrate_pdb: str,
+    output_pdb: Sequence[str],
+    radius: float,
+    radius_het2het: float,
+    include_h2o: bool,
+    exclude_backbone: bool,
+    add_linkh: bool,
+    selected_resn: str,
+    modified_residue: str,
+    ligand_charge: Optional[str],
+    out_json: bool,
+) -> None:
+    time_start = time.perf_counter()
+    from pdb2pocket.utils import (
+        collect_option_values,
+        current_cli_args,
+        format_elapsed,
+        reject_option_like_extra_args,
+    )
+    from pdb2pocket.output import echo
+
+    _argv = current_cli_args(ctx)
+    reject_option_like_extra_args(
+        ctx.args,
+        allowed_values=collect_option_values(_argv, ("-i", "--input", "-o", "--output")),
+        consumed_values=[*complex_pdb, *output_pdb],
+    )
+
+    # Accept space-separated multi-input / -output (``-i a.pdb b.pdb``): collect every
+    # value following each -i / -o from the raw argv (a single -i may be followed by
+    # several paths; repeated -i / -o also works).
+    input_list = collect_option_values(_argv, ("-i", "--input")) or list(complex_pdb)
+    _outs = collect_option_values(_argv, ("-o", "--output"))
+    output_list: Optional[List[str]] = _outs if _outs else (list(output_pdb) if output_pdb else None)
+
+    ns = argparse.Namespace(
+        complex_pdb=input_list,
+        substrate_pdb=substrate_pdb,
+        output_pdb=output_list,
+        radius=radius,
+        radius_het2het=radius_het2het,
+        include_h2o=include_h2o,
+        exclude_backbone=exclude_backbone,
+        add_linkh=add_linkh,
+        selected_resn=selected_resn,
+        modified_residue=modified_residue,
+        ligand_charge=ligand_charge,
+        verbose=True,  # Retained API field; output follows the global -v gate.
+    )
+    result = extract(ns, api=out_json)
+
+    if out_json and result is not None:
+        from pathlib import Path as _Path
+        from pdb2pocket.utils import write_result_json
+
+        # Determine output directory from the first output PDB path
+        first_output = (output_list or ["model.pdb"])[0]
+        out_dir = _Path(first_output).resolve().parent
+
+        counts = result.get("counts", [{}])
+        first_counts = counts[0] if counts else {}
+        charge_summary = result.get("charge_summary", {})
+
+        result_data = {
+            "status": "ok",
+            "n_atoms_raw": first_counts.get("raw_atoms"),
+            "n_atoms_extracted": first_counts.get("kept_atoms"),
+            "total_charge": charge_summary.get("total_charge"),
+            "protein_charge": charge_summary.get("protein_charge"),
+            "ligand_total_charge": charge_summary.get("ligand_total_charge"),
+            "ion_total_charge": charge_summary.get("ion_total_charge"),
+            "ion_charges": charge_summary.get("ion_charges"),
+            "unknown_residue_charges": charge_summary.get("unknown_residue_charges"),
+            "n_link_hydrogens": result.get("n_link_hydrogens", 0),
+            "files": {_Path(o).name: str(o) for o in result.get("outputs", [])},
+            "center": substrate_pdb,
+            "radius": radius,
+            "exclude_backbone": exclude_backbone,
+            "include_h2o": include_h2o,
+            "ligand_charge_input": ligand_charge,
+            "input_files": [str(p) for p in input_list],
+        }
+        write_result_json(out_dir, result_data, command="extract")
+    echo(format_elapsed("[time] Elapsed Time for Extract", time_start))
+
+
+def load_structure(path: str, name: str) -> PDB.Structure.Structure:
+    """
+    Load PDB/mmCIF through the common internal-PDB bridge.
+    """
+    from pathlib import Path
+    from pdb2pocket.utils import prepare_input_structure
+
+    prepared = prepare_input_structure(Path(path))
+    try:
+        parser = PDB.PDBParser(QUIET=True)
+        structure = parser.get_structure(name, str(prepared.geom_path))
+        template = prepared.structure_template or coordinate_template_for(prepared.geom_path)
+        if template is not None:
+            attach_template_metadata(structure, template)
+        else:
+            restore_pdb_terminal_resnames(structure, prepared.geom_path)
+    finally:
+        prepared.cleanup()
+    models = list(structure.get_models())
+    if len(models) > 1:
+        _echo_warning(
+            "Input '%s' contains %d MODELs; extract supports single-model PDBs only. "
+            "Using first model (%s) and ignoring the rest.",
+            path,
+            len(models),
+            models[0].id,
+        )
+        for model in models[1:]:
+            structure.detach_child(model.id)
+    missing_elem = [a for a in structure.get_atoms() if not (getattr(a, "element", "") or "").strip()]
+    if missing_elem:
+        raise ValueError(
+            f"Element symbols are missing in '{path}'. "
+            f"For PDB input, run `pdb2reaction add-elem-info -i {path}` before extract; "
+            "mmCIF must provide _atom_site.type_symbol."
+        )
+    return structure
+
+
+#   Formatting helpers (for logging / API)
+
+
+def is_exact_match(lig_atoms: Dict[str, PDB.Vector.Vector],
+                   cand: PDB.Residue.Residue) -> bool:
+    """
+    Return True if candidate residue matches ligand atom names and positions within EXACT_EPS.
+    """
+    for name, vec in lig_atoms.items():
+        if name not in cand:
+            return False
+        if (vec - cand[name].get_vector()).norm() > EXACT_EPS:
+            return False
+    return True
+
+
+def find_substrate_residues(complex_struct, substrate_struct) -> List[PDB.Residue.Residue]:
+    """
+    Find substrate residues in the complex by **exact coordinate match** to a substrate PDB.
+    """
+    substrate_res_list = list(substrate_struct.get_residues())
+    matched: List[PDB.Residue.Residue] = []
+    for lig in substrate_res_list:
+        _, _, _, lig_name = residue_auth_identity(lig)
+        lig_atoms = {a.get_name(): a.get_vector() for a in lig}
+        candidates = [
+            r
+            for r in complex_struct.get_residues()
+            if residue_auth_identity(r)[3] == lig_name and len(r) == len(lig_atoms)
+        ]
+        for cand in candidates:
+            if is_exact_match(lig_atoms, cand):
+                matched.append(cand)
+                break
+        else:
+            chain_id, resseq, icode_str, _ = residue_auth_identity(lig)
+            raise ValueError(
+                f"Exact match not found for substrate residue {lig_name} chain {chain_id} {resseq}{icode_str}"
+            )
+    return matched
+
+
+# ---------- Residue‑ID–based substrate selection ----------
+
+_RES_TOKEN_RE = re.compile(r"""
+    ^\s*
+    (?:(?P<chain>[^:\s,]+)\s*:\s*)?   # optional chain like A or A_long
+    (?P<resseq>[-+]?\d+)              # residue sequence number
+    (?P<icode>[A-Za-z]?)              # optional insertion code (single letter)
+    \s*$
+""", re.VERBOSE)
+
+def _parse_res_tokens(spec: str) -> List[Tuple[str | None, int, str | None]]:
+    """
+    Parse a residue specification string into (chain, resseq, icode) tuples.
+    """
+    # NOTE: ValueError here is intentional — it doubles as a flow-control
+    # signal upstream (`resolve_substrate_residues` calls this parser first
+    # to decide whether the input is an ID spec or a resname list).
+    # Promoting to click.BadParameter would break the ID-vs-name dispatch.
+    if not spec or not spec.strip():
+        raise ValueError("Empty -c/--center specification.")
+    tokens = [t.strip() for t in re.split(r"[,\s]+", spec) if t.strip()]
+    parsed: List[Tuple[str | None, int, str | None]] = []
+    for tok in tokens:
+        m = _RES_TOKEN_RE.match(tok)
+        if not m:
+            raise ValueError(
+                f"Invalid residue specifier '{tok}'. Use '123', '123A', 'A:123', or 'A:123A'."
+            )
+        chain = m.group("chain")
+        resseq = int(m.group("resseq"))
+        icode = m.group("icode") or None
+        parsed.append((chain, resseq, icode))
+    return parsed
+
+
+def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Residue]:
+    """
+    Resolve a comma/space-separated residue list into residues within the complex.
+
+    Matching rules
+    --------------
+    * Chain may be omitted (matches all chains).
+    * Insertion code may be omitted (matches any insertion code for that resseq).
+
+    Returns
+    -------
+    list[Bio.PDB.Residue.Residue]
+    """
+    targets = _parse_res_tokens(spec)
+    found: List[PDB.Residue.Residue] = []
+    seen: Set[Tuple] = set()
+
+    for chain_req, resseq_req, icode_req in targets:
+        matches: List[PDB.Residue.Residue] = []
+        for model in complex_struct:
+            for chain in model:
+                for res in chain.get_residues():
+                    auth_chain, auth_resseq, auth_icode, _ = residue_auth_identity(res)
+                    if chain_req is not None and auth_chain != chain_req:
+                        continue
+                    try:
+                        numeric_resseq = int(auth_resseq)
+                    except ValueError:
+                        continue
+                    if numeric_resseq != resseq_req:
+                        continue
+                    if icode_req is not None and auth_icode != icode_req:
+                        continue
+                    fid = res.get_full_id()
+                    if fid not in seen:
+                        seen.add(fid)
+                        matches.append(res)
+        if not matches:
+            chain_txt = f"{chain_req}:" if chain_req is not None else ""
+            icode_txt = icode_req or ""
+            raise ValueError(f"Residue '{chain_txt}{resseq_req}{icode_txt}' not found in complex.")
+        found.extend(matches)
+
+    return found
+
+# ---------- Residue-name-based substrate selection ----------
+
+_CHAIN_RESNAME_TOKEN_RE = re.compile(
+    r"^\s*(?P<chain>[^:\s,]+)\s*:\s*(?P<resname>[^:\s,]+)"
+    r"(?:\s*:\s*(?P<resseq>[-+]?\d+)(?P<icode>[A-Za-z]?))?\s*$"
+)
+
+
+def _parse_chain_resname_tokens(
+    spec: str,
+) -> List[Tuple[str, str, int | None, str | None]]:
+    """Parse ``CHAIN:RESNAME`` and ``CHAIN:RESNAME:RESSEQ`` selectors."""
+
+    if not spec or not spec.strip():
+        raise ValueError("Empty -c/--center specification.")
+    parsed: List[Tuple[str, str, int | None, str | None]] = []
+    for token in [item.strip() for item in re.split(r"[,\s]+", spec) if item.strip()]:
+        match = _CHAIN_RESNAME_TOKEN_RE.match(token)
+        if match is None:
+            raise ValueError(
+                f"Invalid chain/residue-name selector '{token}'. Use 'A:SAM' or 'A:SAM:123'."
+            )
+        parsed.append(
+            (
+                match.group("chain"),
+                match.group("resname").upper(),
+                int(match.group("resseq")) if match.group("resseq") else None,
+                match.group("icode") or None,
+            )
+        )
+    return parsed
+
+
+def find_substrate_by_chain_resname(
+    complex_struct,
+    spec: str,
+) -> List[PDB.Residue.Residue]:
+    """Resolve chain-qualified residue names, optionally narrowed by resSeq."""
+
+    selectors = _parse_chain_resname_tokens(spec)
+    found: List[PDB.Residue.Residue] = []
+    seen: Set[Tuple] = set()
+    for chain_req, resname_req, resseq_req, icode_req in selectors:
+        matches: List[PDB.Residue.Residue] = []
+        for residue in complex_struct.get_residues():
+            chain, resseq, icode, resname = residue_auth_identity(residue)
+            if chain != chain_req or resname.upper() != resname_req:
+                continue
+            if resseq_req is not None:
+                try:
+                    if int(resseq) != resseq_req:
+                        continue
+                except ValueError:
+                    continue
+            if icode_req is not None and icode != icode_req:
+                continue
+            matches.append(residue)
+        if not matches:
+            suffix = f":{resseq_req}{icode_req or ''}" if resseq_req is not None else ""
+            raise ValueError(
+                f"Residue selector '{chain_req}:{resname_req}{suffix}' not found in complex."
+            )
+        if len(matches) > 1:
+            sample = ", ".join(_fmt_res_id(residue) for residue in matches[:5])
+            _echo_warning(
+                "[extract] Selector '%s:%s' matched %d residues. Using all: %s",
+                chain_req,
+                resname_req,
+                len(matches),
+                sample,
+            )
+        for residue in matches:
+            fid = residue.get_full_id()
+            if fid not in seen:
+                seen.add(fid)
+                found.append(residue)
+    return found
+
+def find_substrate_by_resname(complex_struct, spec: str) -> List[PDB.Residue.Residue]:
+    """
+    Resolve a comma/space-separated residue-name list (e.g., 'GPP,SAM') into residues in the complex.
+
+    Behavior
+    --------
+    * Case-insensitive match against residue `resname`.
+    * If multiple residues share the same name, **all** are included and a **WARNING** is logged.
+    """
+    if not spec or not spec.strip():
+        raise ValueError("Empty -c/--center specification.")
+    tokens = [t.strip().upper() for t in re.split(r"[,\s]+", spec) if t.strip()]
+    found: List[PDB.Residue.Residue] = []
+    seen_fids: Set[Tuple] = set()
+    for rn in tokens:
+        matches = [
+            r
+            for r in complex_struct.get_residues()
+            if residue_auth_identity(r)[3].upper() == rn
+        ]
+        if not matches:
+            raise ValueError(f"Residue name '{rn}' not found in complex.")
+        if len(matches) > 1:
+            try:
+                sample = ", ".join(_fmt_res_id(r) for r in matches[:5])
+            except Exception:
+                sample = "(list omitted)"
+            _echo_warning("[extract] Multiple residues with resname '%s' found (%d). Using all: %s",
+                            rn, len(matches), sample)
+        for r in matches:
+            fid = r.get_full_id()
+            if fid not in seen_fids:
+                seen_fids.add(fid)
+                found.append(r)
+    return found
+
+
+def resolve_substrate_residues(complex_struct, center_spec: str) -> List[PDB.Residue.Residue]:
+    """
+    Determine substrate residues from a PDB/mmCIF path, ID list, or name selector.
+    """
+    if Path(center_spec).suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+        substrate_struct = load_structure(center_spec, "substrate")
+        return find_substrate_residues(complex_struct, substrate_struct)
+    # If it parses as ID-spec, treat as IDs (and propagate any not-found errors).
+    try:
+        _parse_res_tokens(center_spec)
+    except ValueError:
+        pass
+    else:
+        return find_substrate_by_idspec(complex_struct, center_spec)
+    try:
+        _parse_chain_resname_tokens(center_spec)
+    except ValueError:
+        # Otherwise, interpret as an unqualified residue-name list (e.g., GPP,SAM).
+        return find_substrate_by_resname(complex_struct, center_spec)
+    return find_substrate_by_chain_resname(complex_struct, center_spec)
+
+
+#   Polypeptide adjacency (C–N) helper
+
+def are_peptide_adjacent(prev_res: PDB.Residue.Residue,
+                         next_res: PDB.Residue.Residue,
+                         max_cn_dist: float = 1.9,
+                         *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> bool:
+    """
+    Return True if prev_res—next_res are peptide-bond adjacent based on C(prev)–N(next) distance.
+
+    Notes
+    -----
+    Distance‑based criterion; in practice this avoids crossing TER boundaries because missing
+    atoms or long inter‑residue distances will fail the check.
+    """
+    if standard_resname(prev_res) not in amino_acids or standard_resname(next_res) not in amino_acids:
+        return False
+    if ("C" not in prev_res) or ("N" not in next_res):
+        return False
+    try:
+        d = (prev_res["C"].get_vector() - next_res["N"].get_vector()).norm()
+    except Exception:
+        return False
+    return (d == d) and (d <= max_cn_dist)  # d==d to filter NaN
+
+
+def _is_amino_backbone_atom(atom: PDB.Atom.Atom, *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> bool:
+    res = atom.get_parent()
+    return (standard_resname(res) in amino_acids) and (atom.get_name() in BACKBONE_ATOMS)
+
+
+def _add_residue_if_eligible(
+    atom: PDB.Atom.Atom,
+    include_h2o: bool,
+    selected_ids: Set[Tuple],
+    backbone_contact_ids: Set[Tuple],
+    via_backbone: bool,
+    *,
+    amino_acids: Mapping[str, int] = AMINO_ACIDS,
+) -> None:
+    res = atom.get_parent()
+    if not include_h2o and standard_resname(res) in WATER_RES:
+        return
+    fid = res.get_full_id()
+    selected_ids.add(fid)
+    if via_backbone and standard_resname(res) in amino_acids:
+        backbone_contact_ids.add(fid)
+
+
+def select_residues(complex_struct,
+                    substrate_res_list: List[PDB.Residue.Residue],
+                    r_as: float,
+                    r_het: float,
+                    include_h2o: bool,
+                    exclude_backbone: bool,
+                    *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Tuple[Set[Tuple], Set[Tuple]]:
+    """
+    Select model residues around the substrate.
+
+    Selection rule
+    --------------
+    * Always include the substrate residues themselves.
+    * Standard cutoff (`r_as`):
+        - If `exclude_backbone` is **False**: include a residue if **any** atom is within `r_as`.
+        - If `exclude_backbone` is **True**: for **amino acids**, require a **non‑backbone** atom
+          to be within `r_as`; non‑amino‑acid residues are included if **any** atom is within `r_as`.
+    * Hetero‑hetero cutoff (`r_het`):
+        - Neighbor atom must be hetero (element not in {C,H}).
+        - When `exclude_backbone` is **True** and the neighbor is an amino acid, that atom must
+          also be **non‑backbone**.
+
+    Returns
+    -------
+    (selected_ids, backbone_contact_ids)
+      selected_ids : set of residue full-ids to output
+      backbone_contact_ids : subset with any **backbone atom** within r_as or r_het of a substrate atom.
+                             (Waters ignored; only relevant when exclude_backbone == False)
+    """
+    substrate_atoms = [a for lig in substrate_res_list for a in lig]
+    substrate_het = [a for a in substrate_atoms if a.element not in ("C", "H")]
+    ns = NeighborSearch(list(complex_struct.get_atoms()))
+
+    selected_ids: Set[Tuple] = {res.get_full_id() for res in substrate_res_list}
+    backbone_contact_ids: Set[Tuple] = set()
+
+    # standard radius: any atom within r_as (with backbone filter when exclude_backbone==True)
+    for atom in substrate_atoms:
+        for neigh in ns.search(atom.get_coord(), r_as):
+            if exclude_backbone and _is_amino_backbone_atom(neigh, amino_acids=amino_acids):
+                continue  # require non-backbone atom for amino-acid residues
+            via_backbone_neigh = (neigh.get_name() in BACKBONE_ATOMS)
+            _add_residue_if_eligible(
+                neigh,
+                include_h2o,
+                selected_ids,
+                backbone_contact_ids,
+                via_backbone_neigh,
+                amino_acids=amino_acids,
+            )
+
+    # hetero-hetero radius: both sides non-C/H (and non-backbone filter for amino acids when exclude_backbone==True)
+    for atom in substrate_het:
+        for neigh in ns.search(atom.get_coord(), r_het):
+            if neigh.element in ("C", "H"):
+                continue
+            if exclude_backbone and _is_amino_backbone_atom(neigh, amino_acids=amino_acids):
+                continue
+            via_backbone_neigh = (neigh.get_name() in BACKBONE_ATOMS)
+            _add_residue_if_eligible(
+                neigh,
+                include_h2o,
+                selected_ids,
+                backbone_contact_ids,
+                via_backbone_neigh,
+                amino_acids=amino_acids,
+            )
+
+    return selected_ids, backbone_contact_ids
+
+
+def _normalized_element(atom: PDB.Atom.Atom) -> str:
+    element = str(atom.element or "").strip().upper()
+    return "H" if element == "D" else element
+
+
+def _residue_label(residue: PDB.Residue.Residue) -> str:
+    chain = residue.get_parent().id or "-"
+    icode = str(residue.id[2]).strip()
+    return f"{chain}:{residue.get_resname()}:{residue.id[1]}{icode}"
+
+
+def _atom_boundary_label(atom: PDB.Atom.Atom) -> str:
+    return f"{_residue_label(atom.get_parent())}:{atom.get_name()}"
+
+
+def _find_uncapped_boundary_cuts(
+    structure,
+    selected_ids: Set[Tuple],
+    skip_map: Dict[Tuple, Set[str]],
+) -> List[Tuple[str, str, float]]:
+    """Find inferred covalent bonds crossing the output boundary at no cap position.
+
+    Cuts at the cap positions of ``_compute_linkH_defs`` are not reported, with or
+    without --add-linkh. Returns (kept atom, removed atom, distance) tuples.
+    """
+
+    atoms = list(structure.get_atoms())
+    kept = {
+        id(atom): (
+            atom.get_parent().get_full_id() in selected_ids
+            and atom.get_name()
+            not in skip_map.get(atom.get_parent().get_full_id(), set())
+        )
+        for atom in atoms
+    }
+    if not any(kept.values()) or all(kept.values()):
+        return []
+
+    cap_cuts = {target for target, _ in _compute_linkH_defs(structure, selected_ids, skip_map)}
+    search = NeighborSearch(atoms)
+    cuts: Dict[Tuple[str, str], Tuple[str, str, float]] = {}
+    for atom in atoms:
+        if not kept[id(atom)]:
+            continue
+        elem_a = _normalized_element(atom)
+        if elem_a not in _COVALENT_NONMETALS:
+            continue
+        residue = atom.get_parent()
+        for other in search.search(atom.get_coord(), _MAX_BOUNDARY_BOND_DISTANCE):
+            if other is atom or kept[id(other)]:
+                continue
+            elem_b = _normalized_element(other)
+            if elem_b not in _COVALENT_NONMETALS:
+                continue
+            radius_a = _COVALENT_RADII_ANG.get(elem_a)
+            radius_b = _COVALENT_RADII_ANG.get(elem_b)
+            if radius_a is None or radius_b is None:
+                continue
+            distance = float(np.linalg.norm(atom.get_coord() - other.get_coord()))
+            if distance > _BOUNDARY_BOND_SCALE * (radius_a + radius_b):
+                continue
+            if other.get_parent() is residue and (
+                _residue_key_from_res(residue),
+                f"{atom.get_name()}-{other.get_name()}",
+            ) in cap_cuts:
+                continue
+            labels = (_atom_boundary_label(atom), _atom_boundary_label(other))
+            cuts.setdefault(labels, (labels[0], labels[1], distance))
+    return [cuts[key] for key in sorted(cuts)]
+
+
+def _warn_uncapped_boundary_cuts(cuts: Sequence[Tuple[str, str, float]]) -> None:
+    if not cuts:
+        return
+    shown = "; ".join(f"{kept}--{removed} ({distance:.2f} Å)" for kept, removed, distance in cuts[:5])
+    remainder = f"; +{len(cuts) - 5} more" if len(cuts) > 5 else ""
+    _echo_warning(
+        "[extract] %d covalent bond(s) cross the model boundary without a cap hydrogen "
+        "(kept--removed): %s%s. The model is written as is; check its boundary, caps, "
+        "and charge/multiplicity, or build the model by hand.",
+        len(cuts),
+        shown,
+        remainder,
+    )
+
+
+def _uncapped_boundary_records(cuts: Sequence[Tuple[str, str, float]]) -> List[Dict[str, Any]]:
+    return [
+        {"kept": kept, "removed": removed, "distance": round(distance, 3)}
+        for kept, removed, distance in cuts
+    ]
+
+
+def _report_truncated_centers(structure, center_ids: Set[Tuple],
+                              skip_map: Dict[Tuple, Set[str]],
+                              *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> None:
+    """Name amino-acid centers whose main chain was cut, and centers left without atoms."""
+    cut: List[str] = []
+    emptied: List[str] = []
+    for fid in _sorted_fids_by_file_order(structure, center_ids):
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if standard_resname(res) not in amino_acids:
+            continue
+        skip_set = skip_map.get(fid, set())
+        if not skip_set & {"N", "CA", "C"}:
+            continue
+        if {a.get_name() for a in res} <= skip_set:
+            emptied.append(_residue_label(res))
+        else:
+            cut.append(_residue_label(res))
+    if cut:
+        _echo_info(
+            "[extract] Main chain of center residue(s) %s is cut like other residues "
+            "because no peptide-bonded neighbor keeps its main chain; add the neighbor "
+            "to -c to keep it.",
+            ", ".join(cut),
+            level=1,
+        )
+    if emptied:
+        _echo_warning(
+            "[extract] Center residue(s) %s keep no atoms after main-chain truncation; "
+            "add a peptide-bonded neighbor to -c to keep the main chain.",
+            ", ".join(emptied),
+        )
+
+
+def augment_disulfides(structure, selected_ids: Set[Tuple],
+                       cutoff: float = DISULFIDE_CUTOFF):
+    """
+    Include Cys–Cys disulfide partners if either residue is selected (SG–SG ≤ cutoff).
+    """
+    sg_atoms = [r["SG"] for r in structure.get_residues()
+                if standard_resname(r) in {"CYS", "CYX"} and "SG" in r]
+
+    if not sg_atoms:
+        return
+
+    ns = NeighborSearch(sg_atoms)
+    for at in sg_atoms:
+        for other in ns.search(at.get_coord(), cutoff):
+            if other is at:
+                continue
+            f1 = at.get_parent().get_full_id()
+            f2 = other.get_parent().get_full_id()
+            if f1 in selected_ids or f2 in selected_ids:
+                selected_ids.update((f1, f2))
+
+
+#   Proline augmentation (N-side neighbor inclusion; TER-aware)
+
+def augment_proline_prev_neighbor(structure, selected_ids: Set[Tuple], *, amino_acids: Mapping[str, int] = AMINO_ACIDS):
+    """
+    Ensure that if a selected PRO/HYP is not at the N-terminus, the immediately
+    preceding (N-side) amino-acid residue is also selected.
+
+    Notes
+    -----
+    Uses peptide adjacency (C–N ≤ 1.9 Å) to avoid crossing TER boundaries.
+    """
+    added = 0
+    for fid in list(selected_ids):
+        model_id, chain_id, res_id = fid[1], fid[2], fid[3]
+        res: PDB.Residue.Residue = structure[model_id][chain_id].child_dict[res_id]
+        if standard_resname(res) not in {"PRO", "HYP"}:
+            continue
+        chain = structure[model_id][chain_id]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        try:
+            idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+        except StopIteration:
+            continue
+        prev_res = None
+        for j in range(idx - 1, -1, -1):
+            rj = residues[j]
+            if standard_resname(rj) in amino_acids:
+                prev_res = rj
+                break
+        if prev_res is None:
+            continue
+        if not are_peptide_adjacent(prev_res, res, amino_acids=amino_acids):
+            continue
+        prev_fid = prev_res.get_full_id()
+        if prev_fid not in selected_ids:
+            selected_ids.add(prev_fid)
+            added += 1
+    if added:
+        _echo_info("[extract] Added %d N-side neighbor residues for PRO/HYP (TER-aware).", added)
+
+
+def _center_terminal_caps(structure, center_ids: Set[Tuple], *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Tuple[Set[Tuple], Set[Tuple]]:
+    """
+    Return (keep_ncap_ids, keep_ccap_ids) for amino-acid centers at a true chain
+    terminus, so their terminal groups and terminal charges are kept.
+    """
+    keep_ncap_ids: Set[Tuple] = set()
+    keep_ccap_ids: Set[Tuple] = set()
+    for fid in center_ids:
+        model_id, chain_id = fid[1], fid[2]
+        chain = structure[model_id][chain_id]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        try:
+            idx = next(i for i, residue in enumerate(residues) if residue.get_full_id() == fid)
+        except StopIteration:
+            continue
+        cur_res = residues[idx]
+        if standard_resname(cur_res) not in amino_acids:
+            continue
+        prev_res = next(
+            (
+                residues[j]
+                for j in range(idx - 1, -1, -1)
+                if standard_resname(residues[j]) in amino_acids
+            ),
+            None,
+        )
+        next_res = next(
+            (
+                residues[j]
+                for j in range(idx + 1, len(residues))
+                if standard_resname(residues[j]) in amino_acids
+            ),
+            None,
+        )
+        if prev_res is None or not are_peptide_adjacent(prev_res, cur_res, amino_acids=amino_acids):
+            keep_ncap_ids.add(fid)
+        if next_res is None or not are_peptide_adjacent(cur_res, next_res, amino_acids=amino_acids):
+            keep_ccap_ids.add(fid)
+    return keep_ncap_ids, keep_ccap_ids
+
+
+def _proline_terminal_ncaps(structure, selected_ids: Set[Tuple], *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Set[Tuple]:
+    """Selected PRO/HYP at a true N-terminus; they always keep the ring N and its H."""
+    pro_ids = {
+        fid for fid in selected_ids
+        if standard_resname(structure[fid[1]][fid[2]].child_dict[fid[3]]) in {"PRO", "HYP"}
+    }
+    return _center_terminal_caps(structure, pro_ids, amino_acids=amino_acids)[0]
+
+
+#   Backbone-contact neighbor augmentation (exclude_backbone == False; TER-aware)
+
+def augment_backbone_contact_neighbors(structure,
+                                       selected_ids: Set[Tuple],
+                                       backbone_contact_ids: Set[Tuple],
+                                       center_ids: Set[Tuple],
+                                       *,
+                                       report: bool = True,
+                                       amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Tuple[Set[Tuple], Set[Tuple]]:
+    """
+    If a truncated residue had **any backbone atom** within selection radii,
+    include its immediate N- and C-side amino-acid neighbors **only if peptide-bond adjacent**.
+
+    If a side has no peptide-adjacent neighbor (true terminus; e.g., separated by TER),
+    mark the residue to **keep** the respective terminal atoms (N/H* for N-terminus; C/O/OXT for C-terminus).
+
+    Returns
+    -------
+    keep_ncap_ids, keep_ccap_ids : sets of full-ids whose terminal caps must be preserved
+    """
+    keep_ncap_ids: Set[Tuple] = set()
+    keep_ccap_ids: Set[Tuple] = set()
+    added = 0
+    termini_kept_n = 0
+    termini_kept_c = 0
+
+    for fid in list(backbone_contact_ids):
+        if fid in center_ids:
+            continue
+        model_id, chain_id = fid[1], fid[2]
+        chain = structure[model_id][chain_id]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        try:
+            idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+        except StopIteration:
+            continue
+
+        cur_res = residues[idx]
+
+        # previous amino-acid — require peptide adjacency
+        prev_res = None
+        for j in range(idx - 1, -1, -1):
+            rj = residues[j]
+            if standard_resname(rj) in amino_acids:
+                prev_res = rj
+                break
+        if prev_res is not None and are_peptide_adjacent(prev_res, cur_res, amino_acids=amino_acids):
+            prev_fid = prev_res.get_full_id()
+            if prev_fid not in selected_ids:
+                selected_ids.add(prev_fid)
+                added += 1
+        else:
+            keep_ncap_ids.add(fid)
+            termini_kept_n += 1
+
+        # next amino-acid — require peptide adjacency
+        next_res = None
+        for j in range(idx + 1, len(residues)):
+            rj = residues[j]
+            if standard_resname(rj) in amino_acids:
+                next_res = rj
+                break
+        if next_res is not None and are_peptide_adjacent(cur_res, next_res, amino_acids=amino_acids):
+            next_fid = next_res.get_full_id()
+            if next_fid not in selected_ids:
+                selected_ids.add(next_fid)
+                added += 1
+        else:
+            keep_ccap_ids.add(fid)
+            termini_kept_c += 1
+
+    if report and (added or termini_kept_n or termini_kept_c):
+        _echo_info("[extract] Backbone-contact context (TER-aware): added %d neighbors; kept N-cap on %d, C-cap on %d residues.",
+                     added, termini_kept_n, termini_kept_c)
+    return keep_ncap_ids, keep_ccap_ids
+
+
+def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], center_ids: Set[Tuple],
+                       exclude_backbone: bool,
+                       keep_ncap_ids: Set[Tuple] | None = None,
+                       keep_ccap_ids: Set[Tuple] | None = None,
+                       *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Dict[Tuple, Set[str]]:
+    """
+    Decide which atoms to delete from selected residues.
+
+    Returns
+    -------
+    dict[full-id -> set(atom_names_to_delete)]
+    """
+    keep_ncap_ids = keep_ncap_ids or set()
+    keep_ccap_ids = keep_ccap_ids or set()
+
+    # Amino-acid centers are cut like other residues at segment ends. With
+    # --exclude-backbone only centers form segments, so the main chain is kept
+    # only between peptide-bonded centers.
+    segment_ids = (selected_ids & center_ids) if exclude_backbone else selected_ids
+    chain_map: Dict[Tuple[str, str], List[Tuple]] = {}
+    for fid in _sorted_fids_by_file_order(structure, segment_ids):
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if fid in center_ids and standard_resname(res) not in amino_acids:
+            continue
+        if standard_resname(res) in WATER_RES:
+            continue
+        chain_map.setdefault((fid[1], fid[2]), []).append(fid)
+
+    skip: Dict[Tuple, Set[str]] = {}
+
+    # --- TER-aware segmentation: split by peptide adjacency in file order ---
+    for (model, chain), fids in chain_map.items():
+        chain_obj = structure[model][chain]
+        residues_all: List[PDB.Residue.Residue] = list(chain_obj.get_residues())
+        index_map: Dict[Tuple, int] = {r.get_full_id(): i for i, r in enumerate(residues_all)}
+
+        # sort by file order
+        fids.sort(key=lambda x: index_map.get(x, 10**9))
+
+        # build segments by peptide-bond adjacency
+        segs: List[List[Tuple]] = []
+        cur_seg: List[Tuple] = []
+        for _k, fid in enumerate(fids):
+            if not cur_seg:
+                cur_seg = [fid]
+                continue
+            prev_fid = cur_seg[-1]
+            prev_res = chain_obj.child_dict[prev_fid[3]]
+            cur_res = chain_obj.child_dict[fid[3]]
+            if are_peptide_adjacent(prev_res, cur_res, amino_acids=amino_acids):
+                cur_seg.append(fid)
+            else:
+                segs.append(cur_seg)
+                cur_seg = [fid]
+        if cur_seg:
+            segs.append(cur_seg)
+
+        # apply cap deletions on these TER-aware segments
+        for seg in segs:
+            n_id, c_id = seg[0], seg[-1]
+            single = len(seg) == 1
+
+            def add(fid_local, names):
+                skip.setdefault(fid_local, set()).update(names)
+
+            n_res = chain_obj.child_dict[n_id[3]]
+            c_res = chain_obj.child_dict[c_id[3]]
+
+            # N-terminal cap deletion (only for amino acids; skip if PRO/HYP or explicitly kept)
+            if (standard_resname(n_res) in amino_acids) and (standard_resname(n_res) not in {"PRO", "HYP"}) and (n_id not in keep_ncap_ids):
+                add(n_id, {"N", "H", "H1", "H2", "H3", "HN"})
+            # C-terminal cap deletion (only for amino acids; skip if explicitly kept)
+            if (standard_resname(c_res) in amino_acids) and (c_id not in keep_ccap_ids):
+                add(c_id, {"C", "O", "OXT"})
+
+            # Isolated stretch – remove CA/HA* (only for amino acids; except PRO/HYP
+            # and residues that keep a terminal group on CA)
+            if single and (standard_resname(n_res) in amino_acids) and (standard_resname(n_res) not in {"PRO", "HYP"}) \
+                    and (n_id not in keep_ncap_ids) and (n_id not in keep_ccap_ids):
+                add(n_id, {"CA", "HA", "HA2", "HA3"})
+
+    #   Optional: remove all backbone atoms outside the centers (the centers were
+    #             cut by the segment rule above). PRO/HYP keep N, CA, and HA* to
+    #             preserve the ring.
+    if exclude_backbone:
+        for fid in _sorted_fids_by_file_order(structure, selected_ids):
+            if fid in center_ids:
+                continue
+            res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+            if standard_resname(res) in WATER_RES:
+                continue
+            if standard_resname(res) in amino_acids:
+                if standard_resname(res) in {"PRO", "HYP"}:
+                    to_remove = BACKBONE_ALL - {"N", "CA", "HA", "H", "H1", "H2", "H3"}
+                else:
+                    to_remove = BACKBONE_ALL
+                skip.setdefault(fid, set()).update(to_remove)
+
+        # Preserve peptide carbonyl on the N-side neighbor of PRO/HYP
+        for fid in _sorted_fids_by_file_order(structure, selected_ids):
+            res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+            if standard_resname(res) not in {"PRO", "HYP"}:
+                continue
+            chain = structure[fid[1]][fid[2]]
+            residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+            try:
+                idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+            except StopIteration:
+                continue
+            prev_res = None
+            for j in range(idx - 1, -1, -1):
+                rj = residues[j]
+                if standard_resname(rj) in amino_acids:
+                    prev_res = rj
+                    break
+            if prev_res is None:
+                continue
+            if not are_peptide_adjacent(prev_res, res, amino_acids=amino_acids):
+                continue
+            prev_fid = prev_res.get_full_id()
+            if prev_fid in selected_ids:
+                sk = skip.setdefault(prev_fid, set())
+                for nm in ("C", "O", "OXT"):
+                    if nm in sk:
+                        sk.remove(nm)
+
+    # Always keep CA on the N-side neighbor of PRO/HYP (independent of --exclude-backbone)
+    for fid in _sorted_fids_by_file_order(structure, selected_ids):
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if standard_resname(res) not in {"PRO", "HYP"}:
+            continue
+        chain = structure[fid[1]][fid[2]]
+        residues: List[PDB.Residue.Residue] = list(chain.get_residues())
+        try:
+            idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
+        except StopIteration:
+            continue
+        prev_res = None
+        for j in range(idx - 1, -1, -1):
+            rj = residues[j]
+            if standard_resname(rj) in amino_acids:
+                prev_res = rj
+                break
+        if prev_res is None:
+            continue
+        if not are_peptide_adjacent(prev_res, res, amino_acids=amino_acids):
+            continue
+        prev_fid = prev_res.get_full_id()
+        if prev_fid in selected_ids:
+            sk = skip.setdefault(prev_fid, set())
+            if "CA" in sk:
+                sk.remove("CA")
+
+    _sync_hydrogens_with_parents(structure, skip)
+    return skip
+
+
+_H_PARENT_MAX_DISTANCE = 1.5  # Å; covers C/N/O–H and S–H bonds
+
+
+def _sync_hydrogens_with_parents(structure, skip: Dict[Tuple, Set[str]]) -> None:
+    """Keep or remove each hydrogen together with its nearest heavy atom in the same residue."""
+    for fid, skip_set in skip.items():
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        heavy = [a for a in res if _normalized_element(a) != "H"]
+        if not heavy:
+            continue
+        heavy_xyz = np.array([a.get_coord() for a in heavy], dtype=float)
+        for atom in res:
+            if _normalized_element(atom) != "H":
+                continue
+            dist = np.linalg.norm(heavy_xyz - np.asarray(atom.get_coord(), dtype=float), axis=1)
+            nearest = int(np.argmin(dist))
+            if dist[nearest] > _H_PARENT_MAX_DISTANCE:
+                continue
+            if heavy[nearest].get_name() in skip_set:
+                skip_set.add(atom.get_name())
+            else:
+                skip_set.discard(atom.get_name())
+
+
+def _atom_present_in_output(res: PDB.Residue.Residue, name: str, skip_set: Set[str]) -> bool:
+    """
+    True if the atom exists originally AND is not marked for deletion.
+    """
+    return (name in res) and (name not in skip_set)
+
+def _atom_removed_by_truncation(res: PDB.Residue.Residue, name: str, skip_set: Set[str]) -> bool:
+    """
+    True if the atom exists originally AND is marked for deletion.
+    """
+    return (name in res) and (name in skip_set)
+
+def compute_linkH_atoms(structure,
+                        selected_ids: Set[Tuple],
+                        skip_map: Dict[Tuple, Set[str]]) -> List[Tuple[float, float, float]]:
+    """
+    Identify severed bonds created by truncation and compute link‑H coordinates.
+
+    Rules
+    -----
+    * Normal residues: place H along **CB→CA**, **CA→N**, **CA→C** if partner was removed.
+    * PRO/HYP: place H along **CA→C** only.
+    * Parent atom **must be Carbon**; H is placed along (parent → removed_partner) at **1.09 Å**.
+
+    Returns
+    -------
+    list of (x, y, z) coordinates for link‑H atoms
+    """
+    link_coords: List[Tuple[float, float, float]] = []
+
+    for fid in _sorted_fids_by_file_order(structure, selected_ids):
+        model_id, chain_id, res_id = fid[1], fid[2], fid[3]
+        res: PDB.Residue.Residue = structure[model_id][chain_id].child_dict[res_id]
+        if standard_resname(res) in WATER_RES:
+            continue
+        skip_set = skip_map.get(fid, set())
+        resname = standard_resname(res)
+
+        def _add_if_cut(parent_name: str, partner_name: str):
+            if not _atom_present_in_output(res, parent_name, skip_set):
+                return
+            if not _atom_removed_by_truncation(res, partner_name, skip_set):
+                return
+            parent = res[parent_name]
+            partner = res[partner_name]
+            parent_elem = (parent.element or parent.get_name()[0]).upper()
+            if parent_elem != "C":
+                return
+            v = np.array(partner.get_coord(), dtype=float) - np.array(parent.get_coord(), dtype=float)
+            norm = np.linalg.norm(v)
+            if not np.isfinite(norm) or norm < 1e-6:
+                return
+            v /= norm
+            dist = 1.09  # C–H
+            h = np.array(parent.get_coord(), dtype=float) + v * dist
+            link_coords.append((float(h[0]), float(h[1]), float(h[2])))
+
+        if resname in {"PRO", "HYP"}:
+            _add_if_cut("CA", "C")
+        else:
+            _add_if_cut("CB", "CA")
+            _add_if_cut("CA", "N")
+            _add_if_cut("CA", "C")
+
+    return link_coords
+
+
+def _max_serial_from_pdb_text(pdb_text: str) -> int:
+    """
+    Find the maximum atom serial number in PDB text.
+    """
+    max_serial = 0
+    for line in pdb_text.splitlines():
+        if line.startswith("ATOM") or line.startswith("HETATM"):
+            try:
+                serial = int(line[6:11])
+                if serial > max_serial:
+                    max_serial = serial
+            except Exception:
+                continue
+    return max_serial
+
+
+def _format_linkH_block(link_coords: List[Tuple[float, float, float]],
+                        start_serial: int,
+                        chain_id: str = "L") -> str:
+    """
+    Format a contiguous HETATM block for link‑H atoms.
+
+    Conventions
+    -----------
+    * Atom name: HL
+    * Residue name: LKH
+    * Chain: chain_id (default 'L')
+    * Residue numbers: 1..N (one pseudo‑residue per H)
+    """
+    lines: List[str] = []
+    serial = start_serial
+    resseq = 1
+    for (x, y, z) in link_coords:
+        serial += 1
+        line = (
+            f"HETATM{serial:5d} "
+            f"{'HL':>4s} "
+            f"{'LKH':>3s} "
+            f"{chain_id}"
+            f"{resseq:4d}    "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}"
+            f"{1.00:6.2f}{0.00:6.2f}"
+            f"          {'H':>2s}"
+        )
+        lines.append(line)
+        resseq += 1
+    return ("\n".join(lines) + ("\n" if lines else ""))
+
+
+# =========================== Cross-structure helpers ===========================
+#   Multi-model driver utilities
+
+def _build_key_maps(structure) -> Tuple[Dict[ResidueKey, Tuple], Dict[Tuple, ResidueKey]]:
+    """
+    Create maps between ResidueKey and full-id for a structure.
+    """
+    key2fid: Dict[ResidueKey, Tuple] = {}
+    fid2key: Dict[Tuple, ResidueKey] = {}
+    for model in structure:
+        for chain in model:
+            for res in chain.get_residues():
+                key = _residue_key_from_res(res)
+                fid = res.get_full_id()
+                key2fid[key] = fid
+                fid2key[fid] = key
+    return key2fid, fid2key
+
+def _keys_to_fids(structure, keys: Iterable[ResidueKey]) -> Set[Tuple]:
+    """
+    Translate a set of ResidueKeys into full-ids for this structure.
+    """
+    key2fid, _ = _build_key_maps(structure)
+    fids: Set[Tuple] = set()
+    missing: List[ResidueKey] = []
+    for k in keys:
+        fid = key2fid.get(k)
+        if fid is None:
+            missing.append(k)
+        else:
+            fids.add(fid)
+    if missing:
+        raise ValueError(f"Some residues not found in structure: {missing[:5]}{' ...' if len(missing)>5 else ''}")
+    return fids
+
+def _fids_to_keys(structure, fids: Iterable[Tuple]) -> Set[ResidueKey]:
+    """
+    Translate a set of full-ids into ResidueKeys.
+    """
+    return {_residue_key_from_fid(structure, fid) for fid in fids}
+
+def _substrate_residues_for_structs(structs: List[PDB.Structure.Structure],
+                                    center_spec: str) -> List[List[PDB.Residue.Residue]]:
+    """
+    Resolve substrate residues per structure.
+
+    Behavior
+    --------
+    * If `center_spec` is a PDB/mmCIF path: exact-match on the first structure only,
+      then propagate to others by a residue‑ID list derived from the first match.
+    * If `center_spec` is an ID list: apply to all structures.
+    * If `center_spec` is a residue‑name list: apply to all structures; names may match multiple residues
+      (all included; WARNING logged per structure).
+    """
+    if Path(center_spec).suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+        sub_first = resolve_substrate_residues(structs[0], center_spec)
+        selected_keys = [_residue_key_from_res(res) for res in sub_first]
+        out: List[List[PDB.Residue.Residue]] = []
+        for st in structs:
+            residues_by_key = {
+                _residue_key_from_res(res): res for res in st.get_residues()
+            }
+            missing = [key for key in selected_keys if key not in residues_by_key]
+            if missing:
+                raise ValueError(
+                    "Center-file residue identity is missing from a reaction "
+                    f"structure: {missing[:5]}"
+                )
+            out.append([residues_by_key[key] for key in selected_keys])
+        return out
+    else:
+        # Distinguish ID-spec vs resname list by attempting to parse as IDs first.
+        try:
+            _parse_res_tokens(center_spec)
+        except ValueError:
+            pass
+        else:
+            return [find_substrate_by_idspec(st, center_spec) for st in structs]
+        try:
+            _parse_chain_resname_tokens(center_spec)
+        except ValueError:
+            return [find_substrate_by_resname(st, center_spec) for st in structs]
+        return [find_substrate_by_chain_resname(st, center_spec) for st in structs]
+
+def _disulfide_partner_keys(structure, candidate_keys: Set[ResidueKey],
+                            cutoff: float = DISULFIDE_CUTOFF) -> Set[ResidueKey]:
+    """
+    Return ResidueKeys of disulfide partners to include for any selected CYS/CYX.
+    """
+    key2fid, _ = _build_key_maps(structure)
+    sg_atoms: List[PDB.Atom.Atom] = []
+    res_of_atom: Dict[PDB.Atom.Atom, ResidueKey] = {}
+    for res in structure.get_residues():
+        if standard_resname(res) in {"CYS", "CYX"} and "SG" in res:
+            at = res["SG"]
+            sg_atoms.append(at)
+            res_of_atom[at] = _residue_key_from_res(res)
+    add: Set[ResidueKey] = set()
+    if not sg_atoms:
+        return add
+    ns = NeighborSearch(sg_atoms)
+    for at in sg_atoms:
+        for other in ns.search(at.get_coord(), cutoff):
+            if other is at:
+                continue
+            k1 = res_of_atom[at]
+            k2 = res_of_atom[other]
+            if (k1 in candidate_keys) or (k2 in candidate_keys):
+                add.add(k1); add.add(k2)
+    return add
+
+def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
+    """
+    Light consistency check across inputs:
+    - Enforce identical atom counts.
+    - Spot‑check ordering at the beginning and end of the atom list; if mismatched there (and overall lists differ),
+      raise an error.
+    """
+    def signature(st: PDB.Structure.Structure) -> List[str]:
+        sig: List[str] = []
+        for model in st:
+            for chain in model:
+                for res in chain.get_residues():
+                    het, resseq, icode = res.id
+                    auth_chain, auth_resseq, auth_icode, auth_resname = residue_auth_identity(res)
+                    base = f"{auth_chain}|{het}|{auth_resseq}{auth_icode}|{auth_resname}"
+                    for atom in res:
+                        element = str(getattr(atom, "element", "") or "").strip().upper()
+                        sig.append(base + f"|{atom.get_name()}|{element}")
+        return sig
+    sig0 = signature(structs[0])
+    for i in range(1, len(structs)):
+        sigi = signature(structs[i])
+        if len(sigi) != len(sig0):
+            raise ValueError(f"[multi] Atom count mismatch between input #1 and input #{i+1}: {len(sig0)} vs {len(sigi)}")
+        # Full per-atom signature identity: a swapped MIDDLE atom (e.g. OE1/OE2
+        # order flip in a mid-chain GLU) must raise, not just first/last-10.
+        # A prior first10/last10 spot-check AND-gate let reordered middles pass
+        # silently -> positionally-mispaired R/P endpoints -> nonphysical coord.
+        if sig0 != sigi:
+            raise ValueError(f"[multi] Atom order mismatch between input #1 and input #{i+1}.")
+
+
+def _strip_trailing_END(text: str) -> str:
+    """
+    Remove trailing 'END' lines and ensure a final newline.
+    """
+    lines = [ln for ln in text.splitlines() if ln.strip() != "END"]
+    out = "\n".join(lines)
+    if not out.endswith("\n"):
+        out += "\n"
+    return out
+
+
+def _compute_linkH_defs(structure,
+                        selected_ids: Set[Tuple],
+                        skip_map: Dict[Tuple, Set[str]]) -> List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]]:
+    """
+    Deterministic list of link‑H definitions and coordinates.
+
+    Returns
+    -------
+    list of ((ResidueKey, cut_type), (x, y, z)), where cut_type ∈ {"CB-CA","CA-N","CA-C"}.
+    Ordering is by residue file order, then by cut_type in the sequence above.
+    """
+    out: List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]] = []
+    for fid in _sorted_fids_by_file_order(structure, selected_ids):
+        res: PDB.Residue.Residue = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if standard_resname(res) in WATER_RES:
+            continue
+        skip_set = skip_map.get(fid, set())
+        key = _residue_key_from_res(res)
+
+        def _maybe(parent_name: str, partner_name: str, cut_type: str):
+            if not _atom_present_in_output(res, parent_name, skip_set):
+                return
+            if not _atom_removed_by_truncation(res, partner_name, skip_set):
+                return
+            parent = res[parent_name]
+            partner = res[partner_name]
+            parent_elem = (parent.element or parent.get_name()[0]).upper()
+            if parent_elem != "C":
+                return
+            v = np.array(partner.get_coord(), dtype=float) - np.array(parent.get_coord(), dtype=float)
+            norm = np.linalg.norm(v)
+            if not np.isfinite(norm) or norm < 1e-6:
+                return
+            v /= norm
+            dist = 1.09
+            h = np.array(parent.get_coord(), dtype=float) + v * dist
+            out.append(((key, cut_type), (float(h[0]), float(h[1]), float(h[2]))))
+
+        if standard_resname(res) in {"PRO", "HYP"}:
+            _maybe("CA", "C", "CA-C")
+        else:
+            _maybe("CB", "CA", "CB-CA")
+            _maybe("CA", "N",  "CA-N")
+            _maybe("CA", "C",  "CA-C")
+
+
+    return out
+
+
+def _guard_extract_output_paths(args) -> None:
+    sources = [Path(path) for path in args.complex_pdb]
+    center = Path(args.substrate_pdb)
+    if center.suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+        sources.append(center)
+    if getattr(args, "selected_resn", None):
+        selected = Path(args.selected_resn)
+        if selected.suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+            sources.append(selected)
+
+    outputs = args.output_pdb[:1] if len(args.complex_pdb) == 1 else args.output_pdb
+    for output in map(Path, outputs):
+        for candidate in (output, output.with_suffix(".cif")):
+            destination = candidate.expanduser().resolve()
+            for source in sources:
+                input_path = source.expanduser().resolve()
+                if input_path == destination or (
+                    input_path.exists() and destination.exists()
+                    and os.path.samefile(input_path, destination)
+                ):
+                    raise click.UsageError(
+                        f"Input {source} physically aliases extract output {destination}."
+                    )
+
+
+def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> Dict[str, Any]:
+    """
+    Multi‑structure driver.
+
+    Args
+    ----
+    args : argparse.Namespace
+        Parsed CLI arguments (or equivalent) controlling selection, truncation, outputs.
+
+    Returns
+    -------
+    dict
+        {
+          'outputs': List[str],
+          'counts': List[{'raw_atoms': int, 'kept_atoms': int}],  # per model
+          'charge_summary': {...},  # computed on model #1
+          'n_link_hydrogens': int,
+          'uncapped_boundaries': List[{'kept': str, 'removed': str, 'distance': float}],
+        }
+    """
+    _guard_extract_output_paths(args)
+    paths: List[str] = args.complex_pdb
+    if len(args.output_pdb) == len(paths):
+        resolved_outputs = [
+            Path(path).expanduser().resolve(strict=False)
+            for path in args.output_pdb
+        ]
+        if len(set(resolved_outputs)) != len(resolved_outputs):
+            raise ValueError(
+                "[extract:multi] Per-structure output paths must be distinct. "
+                "Provide one unique -o/--output path for each input."
+            )
+    names = [f"complex{i+1}" for i in range(len(paths))]
+    structs: List[PDB.Structure.Structure] = [load_structure(p, n) for p, n in zip(paths, names)]
+
+    _echo_info("[extract:multi] Loaded %d structures.", len(structs))
+    _assert_atom_ordering_identical(structs)
+
+    # Substrates per structure (PDB-path -> first only, then propagate by IDs)
+    subs_per_struct: List[List[PDB.Residue.Residue]] = _substrate_residues_for_structs(structs, args.substrate_pdb)
+
+    union_sel_keys: Set[ResidueKey] = set()
+    union_bb_contact_keys: Set[ResidueKey] = set()
+
+    for st, subs in zip(structs, subs_per_struct):
+        selected_ids, bb_contact_ids = select_residues(st, subs, args.radius, args.radius_het2het, args.include_h2o, args.exclude_backbone, amino_acids=amino_acids)
+        union_sel_keys |= _fids_to_keys(st, selected_ids)
+        union_bb_contact_keys |= _fids_to_keys(st, bb_contact_ids)
+
+    _echo_info("[extract:multi] Initial union selection: %d residues; backbone-contact: %d residues.",
+                 len(union_sel_keys), len(union_bb_contact_keys))
+
+    # 1a) Force-include residues via --selected-resn (OR across structures)
+    if getattr(args, "selected_resn", ""):
+        forced_union: Set[ResidueKey] = set()
+        for st in structs:
+            forced_res = resolve_substrate_residues(st, args.selected_resn)
+            forced_union |= {_residue_key_from_res(r) for r in forced_res}
+        if forced_union:
+            _echo_info("[extract:multi] Force-include (--selected-resn): +%d residues.", len(forced_union))
+            union_sel_keys |= forced_union
+
+    dis_keys_union: Set[ResidueKey] = set()
+    for st in structs:
+        dis_keys_union |= _disulfide_partner_keys(st, union_sel_keys, DISULFIDE_CUTOFF)
+    if dis_keys_union:
+        _echo_info("[extract:multi] Disulfide partner addition (union): +%d residues.", len(dis_keys_union))
+    union_sel_keys |= dis_keys_union
+
+    keep_ncap_union: Set[ResidueKey] = set()
+    keep_ccap_union: Set[ResidueKey] = set()
+    for st, subs in zip(structs, subs_per_struct):
+        kn_fids, kc_fids = _center_terminal_caps(st, {r.get_full_id() for r in subs}, amino_acids=amino_acids)
+        keep_ncap_union |= _fids_to_keys(st, kn_fids)
+        keep_ccap_union |= _fids_to_keys(st, kc_fids)
+    if not args.exclude_backbone and union_bb_contact_keys:
+        added_neighbor_union: Set[ResidueKey] = set()
+        for st, subs in zip(structs, subs_per_struct):
+            sel_ids = _keys_to_fids(st, union_sel_keys)
+            bb_ids = _keys_to_fids(st, union_bb_contact_keys & _fids_to_keys(st, sel_ids))
+            sub_ids = {r.get_full_id() for r in subs}
+            # single call performs neighbor augmentation and returns cap-preservation flags
+            kn_fids, kc_fids = augment_backbone_contact_neighbors(
+                st, sel_ids, bb_ids, sub_ids, report=False,
+                amino_acids=amino_acids,
+            )
+            after_keys = _fids_to_keys(st, sel_ids)
+            added_neighbor_union |= (after_keys - union_sel_keys)
+            keep_ncap_union |= _fids_to_keys(st, kn_fids)
+            keep_ccap_union |= _fids_to_keys(st, kc_fids)
+        if added_neighbor_union:
+            _echo_info("[extract:multi] Backbone-contact neighbor addition (union): +%d residues.",
+                         len(added_neighbor_union))
+        union_sel_keys |= added_neighbor_union
+
+    pro_prev_add_union: Set[ResidueKey] = set()
+    for st in structs:
+        sel_ids = _keys_to_fids(st, union_sel_keys)
+        augment_proline_prev_neighbor(st, sel_ids, amino_acids=amino_acids)
+        added = _fids_to_keys(st, sel_ids) - union_sel_keys
+        pro_prev_add_union |= added
+    if pro_prev_add_union:
+        _echo_info("[extract:multi] PRO/HYP N-side neighbor addition (union): +%d residues.",
+                     len(pro_prev_add_union))
+    union_sel_keys |= pro_prev_add_union
+    for st in structs:
+        keep_ncap_union |= _fids_to_keys(
+            st, _proline_terminal_ncaps(st, _keys_to_fids(st, union_sel_keys), amino_acids=amino_acids)
+        )
+
+    # ==== Build skip maps per structure (using unified selection and cap-keep flags) ====
+    selected_ids_per_struct: List[Set[Tuple]] = []
+    skip_maps_per_struct: List[Dict[Tuple, Set[str]]] = []
+    substrate_idsets_per_struct: List[Set[Tuple]] = []
+
+    for st, subs in zip(structs, subs_per_struct):
+        sel_fids = _keys_to_fids(st, union_sel_keys)
+        selected_ids_per_struct.append(sel_fids)
+        sub_ids = {r.get_full_id() for r in subs}
+        substrate_idsets_per_struct.append(sub_ids)
+        kn_fids = _keys_to_fids(st, keep_ncap_union)
+        kc_fids = _keys_to_fids(st, keep_ccap_union)
+        skip_map = mark_atoms_to_skip(
+            st, sel_fids, sub_ids, args.exclude_backbone, kn_fids, kc_fids,
+            amino_acids=amino_acids,
+        )
+        skip_maps_per_struct.append(skip_map)
+
+    def _skip_names_by_key(st, skip_map):
+        return {
+            _residue_key_from_fid(st, fid): frozenset(names)
+            for fid, names in skip_map.items()
+            if names
+        }
+
+    ref_skip = _skip_names_by_key(structs[0], skip_maps_per_struct[0])
+    for i in range(1, len(structs)):
+        if _skip_names_by_key(structs[i], skip_maps_per_struct[i]) != ref_skip:
+            raise RuntimeError(
+                f"[extract:multi] Removed atoms differ between model #1 and model #{i+1} "
+                f"because a hydrogen is nearest to different heavy atoms; check the input geometries."
+            )
+
+    _report_truncated_centers(structs[0], substrate_idsets_per_struct[0], skip_maps_per_struct[0], amino_acids=amino_acids)
+
+    boundary_cuts: Dict[Tuple[str, str], Tuple[str, str, float]] = {}
+    for st, sel_fids, skip_map in zip(
+        structs, selected_ids_per_struct, skip_maps_per_struct
+    ):
+        for cut in _find_uncapped_boundary_cuts(st, sel_fids, skip_map):
+            boundary_cuts.setdefault((cut[0], cut[1]), cut)
+    uncapped_cuts = [boundary_cuts[key] for key in sorted(boundary_cuts)]
+    _warn_uncapped_boundary_cuts(uncapped_cuts)
+
+    # ==== Compute link‑H definitions for each model and ensure identical targets/order ====
+    linkdefs_per_struct: List[List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]]] = []
+    for st, sel_fids, skip_map in zip(structs, selected_ids_per_struct, skip_maps_per_struct):
+        linkdefs = _compute_linkH_defs(st, sel_fids, skip_map)
+        linkdefs_per_struct.append(linkdefs)
+    ref_targets = [ld[0] for ld in linkdefs_per_struct[0]]
+    for i in range(1, len(linkdefs_per_struct)):
+        targets_i = [ld[0] for ld in linkdefs_per_struct[i]]
+        if targets_i != ref_targets:
+            raise RuntimeError(
+                f"[multi] link-H targets/order differ between model #1 and model #{i+1}. "
+                f"Ensure inputs and options produce identical truncation across models."
+            )
+    _echo_info("[extract:multi] link-H targets common across models: %d.", len(ref_targets))
+
+    # ==== Write outputs ====
+    per_file_outputs = (len(args.output_pdb) == len(paths))
+    if not per_file_outputs and len(args.output_pdb) != 1:
+        raise ValueError("[extract:multi] Provide either a single output path for a multi‑MODEL PDB "
+                         "or exactly N output paths where N == number of inputs for per‑structure outputs.")
+
+    io = PDB.PDBIO()
+    model_texts: List[str] = []
+    model_counts: List[Dict[str, int]] = []
+    output_templates = []
+
+    for m, (st, sel_fids, skip_map) in enumerate(zip(structs, selected_ids_per_struct, skip_maps_per_struct), start=1):
+        io.set_structure(st)
+        buf = _io.StringIO()
+        io.save(buf, AS_Select(sel_fids, skip_map), preserve_atom_numbering=True)
+        main_text = _strip_trailing_END(buf.getvalue())
+
+        # Atom-count diagnostics
+        raw_atoms = sum(len(st[f[1]][f[2]].child_dict[f[3]]) for f in sel_fids)
+        kept_atoms = sum(
+            1 for fid in sel_fids
+            for a in st[fid[1]][fid[2]].child_dict[fid[3]]
+            if a.get_name() not in skip_map.get(fid, set())
+        )
+        _echo_info("[extract:multi] Raw atoms (model %d): %d", m, raw_atoms, level=1)
+        _echo_info("[extract:multi] Atoms after truncation (model %d): %d", m, kept_atoms, level=1)
+        model_counts.append({"raw_atoms": raw_atoms, "kept_atoms": kept_atoms})
+
+        # Append TER + link‑H block (honor --add-linkh)
+        link_coords = [coord for (_, coord) in linkdefs_per_struct[m-1]]
+        if args.add_linkh and link_coords:
+            if not main_text.endswith("\n"):
+                main_text += "\n"
+            parts = [main_text]
+            last_line = main_text.splitlines()[-1].strip() if main_text.strip() else ""
+            if last_line != "TER":
+                parts.append("TER\n")
+            start_serial = _max_serial_from_pdb_text(main_text)
+            parts.append(_format_linkH_block(link_coords, start_serial))
+            main_text = "".join(parts)
+
+        model_texts.append(main_text)
+        output_templates.append(
+            template_from_selected_structure(
+                st,
+                sel_fids,
+                skip_map,
+                link_coordinates=link_coords if args.add_linkh else (),
+            )
+        )
+
+    # ==== Charge summary (first model only) ====
+    charge_summary = compute_charge_summary(
+        structs[0],
+        selected_ids_per_struct[0],
+        substrate_idsets_per_struct[0],
+        getattr(args, "ligand_charge", None),
+        keep_ncap_ids=_keys_to_fids(structs[0], keep_ncap_union),
+        keep_ccap_ids=_keys_to_fids(structs[0], keep_ccap_union),
+        amino_acids=amino_acids,
+    )
+
+    outputs: List[str] = []
+    if per_file_outputs:
+        for idx, text in enumerate(model_texts):
+            content = text
+            if not content.endswith("\n"):
+                content += "\n"
+            content += "END\n"
+            out_path = args.output_pdb[idx]
+            Path(out_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+            with open(out_path, "w") as fh:
+                fh.write(content)
+            outputs.append(out_path)
+            cif_path = register_output_template_and_write_cif(
+                out_path,
+                output_templates[idx],
+            )
+            if cif_path is not None:
+                outputs.append(str(cif_path))
+                _echo_info("[extract:multi] mmCIF model saved to %s", cif_path, level=1)
+            _echo_info("[extract:multi] Single‑model active site model saved to %s", out_path, level=1)
+    else:
+        buf_models: List[str] = []
+        for m, text in enumerate(model_texts, start=1):
+            model_block = []
+            model_block.append(f"MODEL     {m}\n")
+            model_block.append(text)
+            model_block.append("ENDMDL\n")
+            buf_models.append("".join(model_block))
+        out_path = args.output_pdb[0]
+        Path(out_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "w") as fh:
+            for blk in buf_models:
+                fh.write(blk)
+            fh.write("END\n")
+        outputs.append(out_path)
+        cif_path = register_output_template_and_write_cif(
+            out_path,
+            output_templates[0] if output_templates else None,
+        )
+        if cif_path is not None:
+            outputs.append(str(cif_path))
+            _echo_info("[extract:multi] Multi-model mmCIF saved to %s", cif_path, level=1)
+        _echo_info("[extract:multi] Multi‑MODEL active site model saved to %s", out_path, level=1)
+
+    log_charge_summary("[extract:multi]", charge_summary)
+
+    n_linkh = len(ref_targets) if args.add_linkh and ref_targets else 0
+
+    if api:
+        return {
+            "outputs": outputs,
+            "counts": model_counts,
+            "charge_summary": charge_summary,
+            "n_link_hydrogens": n_linkh,
+            "uncapped_boundaries": _uncapped_boundary_records(uncapped_cuts),
+        }
+    else:
+        return
+
+
+class AS_Select(PDB.Select):
+    """
+    Biopython Select subclass that filters residues/atoms according to skip map.
+    """
+    def __init__(self, selected_ids: Set[Tuple], skip_map: Dict[Tuple, Set[str]]):
+        self.ids = selected_ids
+        self.skip = skip_map
+
+    def accept_residue(self, residue):
+        return residue.get_full_id() in self.ids
+
+    def accept_atom(self, atom):
+        fid = atom.get_parent().get_full_id()
+        return atom.get_name() not in self.skip.get(fid, set())
+
+
+#   Main driver (single or multi) — CLI or API
+
+def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
+    """
+    Run extraction with a pre-built argparse Namespace.
+
+    The CLI entry point is the ``cli()`` Click command, which builds the
+    Namespace and calls this function.  For programmatic use, build the
+    Namespace manually or use :func:`extract_api`.
+
+    Args
+    ----
+    args : argparse.Namespace
+        Parsed arguments (required; use ``extract_api()`` for keyword API).
+    api : bool
+        If True, return a structured result dictionary; if False (CLI), return None.
+
+    Returns
+    -------
+    dict | None
+        When api=True, returns { 'outputs', 'counts', 'charge_summary', 'n_link_hydrogens',
+        'uncapped_boundaries' }. Otherwise, None.
+    """
+    if args is None:
+        raise TypeError(
+            "extract() requires an argparse.Namespace; "
+            "use the 'pdb2pocket' CLI or extract_api() for keyword API."
+        )
+
+    amino_acids = AMINO_ACIDS.copy()
+    _mod_res = getattr(args, 'modified_residue', '') or ''
+    if _mod_res:
+        for token in _mod_res.replace(' ', ',').split(','):
+            token = token.strip()
+            if not token:
+                continue
+            if ':' in token:
+                name, charge_str = token.split(':', 1)
+                amino_acids[name.strip().upper()] = lossless_int(
+                    charge_str.strip(), f"--modified-residue charge for {name.strip()!r}"
+                )
+            else:
+                amino_acids[token.upper()] = 0
+        _echo_info("[extract] Modified-residue overrides applied: %s", _mod_res)
+
+    if args.radius == 0.0:
+        args.radius = 0.001
+    if args.radius_het2het == 0.0:
+        args.radius_het2het = 0.001
+
+    # Log extract options
+    _echo_info("[extract] Options: radius=%.2f, radius_het2het=%.2f, "
+               "include_h2o=%s, exclude_backbone=%s, add_linkh=%s, "
+               "selected_resn='%s'",
+               args.radius, args.radius_het2het,
+               args.include_h2o, args.exclude_backbone,
+               getattr(args, 'add_linkh', False),
+               getattr(args, 'selected_resn', ''))
+
+    # default output names
+    if args.output_pdb is None:
+        if len(args.complex_pdb) > 1:
+            # multiple inputs → per-file outputs: model_{original_filename}.pdb
+            args.output_pdb = [
+                f"model_{os.path.splitext(os.path.basename(p))[0]}.pdb"
+                for p in args.complex_pdb
+            ]
+        else:
+            args.output_pdb = ['model.pdb']
+
+    # Single-structure path
+    if len(args.complex_pdb) == 1:
+        _guard_extract_output_paths(args)
+        complex_struct = load_structure(args.complex_pdb[0], "complex")
+
+        # Resolve substrate residues from PDB path or residue-ID/name list
+        substrate_residues = resolve_substrate_residues(complex_struct, args.substrate_pdb)
+        substrate_ids = {r.get_full_id() for r in substrate_residues}
+        _echo_info("[extract] Center residues matched: resseq %s",
+                     [r.id[1] for r in substrate_residues])
+
+        selected_ids, backbone_contact_ids = select_residues(
+            complex_struct, substrate_residues,
+            args.radius, args.radius_het2het,
+            args.include_h2o,
+            args.exclude_backbone,
+            amino_acids=amino_acids,
+        )
+
+        # Force-include residues via --selected-resn
+        if getattr(args, "selected_resn", ""):
+            forced_res = resolve_substrate_residues(complex_struct, args.selected_resn)
+            add_n = 0
+            for r in forced_res:
+                fid = r.get_full_id()
+                if fid not in selected_ids:
+                    selected_ids.add(fid)
+                    add_n += 1
+            if add_n:
+                _echo_info("[extract] Force-include (--selected-resn): +%d residues.", add_n)
+
+        augment_disulfides(complex_struct, selected_ids)
+
+        # Terminal groups of centers, then backbone-contact context (if enabled)
+        keep_ncap_ids, keep_ccap_ids = _center_terminal_caps(complex_struct, substrate_ids, amino_acids=amino_acids)
+        if not args.exclude_backbone and backbone_contact_ids:
+            kn, kc = augment_backbone_contact_neighbors(
+                complex_struct,
+                selected_ids,
+                backbone_contact_ids,
+                substrate_ids,
+                amino_acids=amino_acids,
+            )
+            keep_ncap_ids.update(kn)
+            keep_ccap_ids.update(kc)
+
+        # Ensure PRO's N-side neighbor is included (TER-aware)
+        augment_proline_prev_neighbor(complex_struct, selected_ids, amino_acids=amino_acids)
+        keep_ncap_ids |= _proline_terminal_ncaps(complex_struct, selected_ids, amino_acids=amino_acids)
+
+        # Atom counts
+        raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)
+        _echo_info("[extract] Raw atoms: %d", raw, level=1)
+
+        skip_map = mark_atoms_to_skip(
+            complex_struct, selected_ids, substrate_ids,
+            args.exclude_backbone,
+            keep_ncap_ids,
+            keep_ccap_ids,
+            amino_acids=amino_acids,
+        )
+
+        _report_truncated_centers(complex_struct, substrate_ids, skip_map, amino_acids=amino_acids)
+        uncapped_cuts = _find_uncapped_boundary_cuts(complex_struct, selected_ids, skip_map)
+        _warn_uncapped_boundary_cuts(uncapped_cuts)
+
+        kept_atoms = sum(
+            1 for fid in selected_ids
+            for a in complex_struct[fid[1]][fid[2]].child_dict[fid[3]]
+            if a.get_name() not in skip_map.get(fid, set())
+        )
+        _echo_info("[extract] Atoms after truncation: %d", kept_atoms, level=1)
+
+        # Warn about non-standard residues that may be amino acids
+        _bb_full = {"N", "CA", "C", "O"}
+        for fid in selected_ids:
+            res = complex_struct[fid[1]][fid[2]].child_dict[fid[3]]
+            resname = standard_resname(res)
+            if resname in amino_acids or resname in WATER_RES:
+                continue
+            if fid in substrate_ids:
+                continue
+            res_atoms = {a.get_name() for a in res}
+            if _bb_full.issubset(res_atoms):
+                _resseq = res.get_id()[1]
+                _echo_info(
+                    "[extract] WARNING: Residue %s %d may be an amino acid "
+                    "(has N, CA, C, O) but is not recognized as a standard residue name. "
+                    "Backbone truncation was not applied. "
+                    "Consider preparing the active site model manually.",
+                    resname, _resseq,
+                )
+
+        # Charge summary (single model)
+        charge_summary = compute_charge_summary(
+            complex_struct, selected_ids, substrate_ids, getattr(args, "ligand_charge", None),
+            keep_ncap_ids=keep_ncap_ids,
+            keep_ccap_ids=keep_ccap_ids,
+            amino_acids=amino_acids,
+        )
+
+        # Save structure (and optionally append link‑H block)
+        io = PDB.PDBIO()
+        io.set_structure(complex_struct)
+
+        buf = _io.StringIO()
+        io.save(buf, AS_Select(selected_ids, skip_map), preserve_atom_numbering=True)
+        main_pdb_text = buf.getvalue()
+
+        output_path = args.output_pdb[0]
+        Path(output_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        outputs: List[str] = []
+        link_coords: List[Tuple[float, float, float]] = []
+
+        if args.add_linkh:
+            link_coords = compute_linkH_atoms(complex_struct, selected_ids, skip_map)
+            _echo_info("[extract] Link-H to add: %d", len(link_coords))
+
+            lines = [ln for ln in main_pdb_text.splitlines() if ln.strip() != "END"]
+            if lines and lines[-1].strip() == "TER":
+                pass
+            main_no_end = "\n".join(lines)
+            if not main_no_end.endswith("\n"):
+                main_no_end += "\n"
+
+            final_parts = [main_no_end]
+            if link_coords:
+                final_parts.append("TER\n")
+                start_serial = _max_serial_from_pdb_text(main_no_end)
+                final_parts.append(_format_linkH_block(link_coords, start_serial))
+            final_parts.append("END\n")
+
+            with open(output_path, "w") as fh:
+                fh.write("".join(final_parts))
+            _echo_info("[extract] Binding-Pocket (Active Site) + link-H saved to %s", output_path, level=1)
+            outputs.append(output_path)
+        else:
+            with open(output_path, "w") as fh:
+                fh.write(main_pdb_text)
+            _echo_info("[extract] Binding-Pocket (Active Site) saved to %s", output_path, level=1)
+            outputs.append(output_path)
+
+        output_template = template_from_selected_structure(
+            complex_struct,
+            selected_ids,
+            skip_map,
+            link_coordinates=link_coords if args.add_linkh else (),
+        )
+        cif_path = register_output_template_and_write_cif(output_path, output_template)
+        if cif_path is not None:
+            outputs.append(str(cif_path))
+            _echo_info("[extract] mmCIF active-site model saved to %s", cif_path, level=1)
+
+        log_charge_summary("[extract]", charge_summary)
+
+        n_linkh = len(link_coords) if args.add_linkh else 0
+
+        if api:
+            return {
+                "outputs": outputs,
+                "counts": [{"raw_atoms": raw, "kept_atoms": kept_atoms}],
+                "charge_summary": charge_summary,
+                "n_link_hydrogens": n_linkh,
+                "uncapped_boundaries": _uncapped_boundary_records(uncapped_cuts),
+            }
+        else:
+            return
+
+    # Multi-structure path
+    return extract_multi(args, api=api, amino_acids=amino_acids)
+
+
+def extract_api(complex_pdb: List[str],
+                   center: str,
+                   output: Optional[List[str]] = None,
+                   radius: float = 2.6,
+                   radius_het2het: float = 0.0,
+                   include_h2o: bool = True,
+                   exclude_backbone: bool = False,
+                   add_linkh: bool = True,
+                   selected_resn: str = "",
+                   modified_residue: str = "",
+                   ligand_charge: Optional[float | str | Dict[str, float]] = None,
+                   verbose: bool = False) -> Dict[str, Any]:
+    """
+    Convenience API for programmatic use.
+
+    Args
+    ----
+    complex_pdb : list[str]
+        Input PDB/mmCIF path(s). len==1 → single, len>1 → multi.
+    center : str
+        Extraction centers: a PDB/mmCIF path, residue IDs such as 'A:123,456',
+        residue names such as 'GPP,SAM', or chain-qualified names such as 'A:SAM'.
+    output : list[str] | None
+        Output path(s): one path for multi‑MODEL PDB, or N paths for per‑file outputs.
+        If None, defaults to ['model.pdb'].
+    radius : float
+        Atom–atom cutoff (Å) for inclusion around center atoms.
+    radius_het2het : float
+        Independent hetero‑hetero cutoff (Å) for non‑C/H pairs.
+    include_h2o : bool
+        Include waters in the selection.
+    exclude_backbone : bool
+        Remove main-chain atoms from amino acids; only the main chain between
+        peptide-bonded extraction centers is kept.
+    add_linkh : bool
+        Add link‑H atoms for cut bonds (carbon‑only) and append as HL/LKH HETATM records.
+    selected_resn : str
+        Additional residues to force‑include without radius expansion (comma/space separated).
+    modified_residue : str
+        Comma-separated residue names to treat as amino acids for backbone
+        truncation and charge assignment. ``NAME:charge`` adds or overrides the
+        nominal charge for this extraction; bare ``NAME`` defaults to 0.
+    ligand_charge : float | str | dict[str,float] | None
+        Either a total charge (float/str) for unknown residues (prefer unknown substrate),
+        or a mapping like {'GPP': -3, 'SAM': -1}. In mapping mode, other unknown residues remain 0.
+    verbose : bool
+        Retained API field. Console output follows the active global CLI
+        verbosity context.
+
+    Returns
+    -------
+    dict
+        Same structure as `extract(..., api=True)`.
+    """
+    if not output:
+        output = ['model.pdb']
+    ns = argparse.Namespace(
+        complex_pdb=complex_pdb,
+        substrate_pdb=center,
+        output_pdb=output,
+        radius=radius,
+        radius_het2het=radius_het2het,
+        include_h2o=include_h2o,
+        exclude_backbone=exclude_backbone,
+        add_linkh=add_linkh,
+        selected_resn=selected_resn,
+        modified_residue=modified_residue,
+        ligand_charge=ligand_charge,
+        verbose=verbose,
+    )
+    return extract(ns, api=True)
+
+configure_cli(cli)
