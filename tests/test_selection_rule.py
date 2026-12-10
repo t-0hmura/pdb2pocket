@@ -215,14 +215,30 @@ def test_fill_candidates_keep_atoms_in_the_model(tmp_path):
             assert any(a.element in ("N", "O") for a in side)
 
 
-def test_fit_atom_range_removes_charged_first_sphere_polar_last():
+def test_fit_atom_range_removes_by_six_tiers():
     units = {
-        "glu_far": Unit(1, True, 3.0, "shell", charged=True),
-        "ser_near": Unit(1, True, 2.0, "shell"),
-        "second_charged": Unit(2, True, 5.0, "salt bridge", charged=True),
-        "second_plain": Unit(2, True, 4.0, "salt bridge"),
+        "glu_first": Unit(1, True, 3.0, "shell", charged=True),
+        "ser_first": Unit(1, True, 2.0, "shell"),
+        "phe_first": Unit(1, False, 3.4, "shell"),
+        "lys_second": Unit(2, True, 5.0, "salt bridge", charged=True),
+        "asn_second": Unit(2, True, 4.0, "metal coordination"),
     }
 
-    kept, n_atoms, removed, _ = fit_atom_range(units, [], lambda ids: 10 * len(ids), max_atoms=10, min_atoms=0)
-    assert [fid for fid, _ in removed] == ["second_charged", "second_plain", "ser_near"]
-    assert kept == {"glu_far"}
+    kept, _, removed, _ = fit_atom_range(units, [], lambda ids: 10 * len(ids), max_atoms=10, min_atoms=0)
+    assert [fid for fid, _ in removed] == ["asn_second", "phe_first", "lys_second", "ser_first"]
+    assert kept == {"glu_first"}
+
+
+def test_chargeable_residues_are_classified_by_type(tmp_path):
+    from Bio import PDB
+
+    from pdb2pocket.residue_data import AMINO_ACIDS
+    from pdb2pocket.selection import classify_residues
+
+    source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
+    structure = PDB.PDBParser(QUIET=True).get_structure("s", str(source))
+    center = [r for r in structure.get_residues() if r.get_resname() == "LIG"]
+    units, _bb, _fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
+    by_name = {structure[f[1]][f[2]].child_dict[f[3]].get_resname(): u for f, u in units.items()}
+    assert by_name["GLU"].tier == 5   # first sphere, chargeable
+    assert by_name["LYS"].tier == 3   # second sphere (salt bridge), chargeable

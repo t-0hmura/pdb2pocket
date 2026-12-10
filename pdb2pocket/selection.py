@@ -47,8 +47,15 @@ TIER_NAMES = {
     0: "second sphere, nonpolar",
     1: "second sphere, polar",
     2: "first sphere, nonpolar",
-    3: "first sphere, polar",
+    3: "second sphere, chargeable",
+    4: "first sphere, polar",
+    5: "first sphere, chargeable",
 }
+
+# Residues that can carry a charge, whatever their protonation state; amino acids
+# with a nonzero charge in the residue table and charged ions also count.
+CHARGEABLE_RESNAMES = {"ASP", "ASH", "GLU", "GLH", "LYS", "LYN", "ARG", "ARN",
+                       "HIS", "HID", "HIE", "HIP"}
 
 
 @dataclass
@@ -59,17 +66,21 @@ class Unit:
     polar: bool          # polar contact with its partner (see module docstring)
     distance: float      # shortest heavy-atom distance to the centers (Å)
     reason: str
-    charged: bool = False  # ASP/GLU/LYS/ARG/HIS
+    charged: bool = False  # can carry a charge (see CHARGEABLE_RESNAMES)
 
     @property
     def tier(self) -> int:
-        return (0 if self.sphere == 2 else 2) + (1 if self.polar else 0)
+        """Removal order, lowest first (see TIER_NAMES)."""
+        if self.charged:
+            return 3 if self.sphere == 2 else 5
+        if self.sphere == 2:
+            return 1 if self.polar else 0
+        return 4 if self.polar else 2
 
     @property
-    def removal_key(self) -> Tuple[int, bool, float]:
-        """Sort key for removal: by tier; in the first-sphere polar tier the charged
-        residues go last; within each group the farthest from the centers first."""
-        return (self.tier, self.tier == 3 and self.charged, -self.distance)
+    def removal_key(self) -> Tuple[int, float]:
+        """Sort key for removal: by tier, then the farthest from the centers first."""
+        return (self.tier, -self.distance)
 
 
 def _element(atom: PDB.Atom.Atom) -> str:
@@ -93,6 +104,15 @@ def _charged_atoms(res: PDB.Residue.Residue) -> Tuple[int, List[PDB.Atom.Atom]]:
     if name in CATIONIC_ATOMS:
         return 1, [a for a in res if a.get_name() in CATIONIC_ATOMS[name]]
     return 0, []
+
+
+def _is_chargeable(res: PDB.Residue.Residue, amino_acids: Mapping[str, int]) -> bool:
+    name = standard_resname(res)
+    if name in CHARGEABLE_RESNAMES:
+        return True
+    if name in amino_acids:
+        return amino_acids[name] != 0
+    return name in ION and ION[name] != 0
 
 
 def _is_metal(res: PDB.Residue.Residue) -> bool:
@@ -182,7 +202,7 @@ def classify_residues(
             continue
         if fid not in units:
             units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell",
-                              charged=bool(_charged_atoms(res)[0]))
+                              charged=_is_chargeable(res, amino_acids))
         if standard_resname(res) in amino_acids and atom.get_name() in BACKBONE_HEAVY:
             backbone_contact_ids.add(fid)
 
@@ -233,7 +253,7 @@ def classify_residues(
             units[fid].polar = True
         else:
             units[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="metal coordination",
-                              charged=bool(_charged_atoms(res)[0]))
+                              charged=_is_chargeable(res, amino_acids))
 
     def kept_main_chain(res, atom, main_chain_kept: bool) -> bool:
         """False for a main-chain atom that the model drops."""
@@ -289,7 +309,7 @@ def fit_atom_range(
     included) of the model built from the centers, the forced residues and
     ``unit_ids``. Above ``max_atoms``, units are removed by tier
     (second sphere nonpolar → second sphere polar → first sphere nonpolar →
-    first sphere polar, with the charged residues of the last tier at its end),
+    second sphere chargeable → first sphere polar → first sphere chargeable),
     the farthest from the centers first. Below
     ``min_atoms``, ``fill_candidates`` are added in order while the model stays
     within ``max_atoms``.

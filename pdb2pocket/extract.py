@@ -158,7 +158,8 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     help=(
         "Largest model (all atoms, cap hydrogens included) for --selection rule. Above it, "
         "residues are removed: second-sphere nonpolar, second-sphere polar, first-sphere nonpolar, "
-        "then first-sphere polar (charged residues last), the farthest from the centers first."
+        "second-sphere chargeable (Asp/Glu/Lys/Arg/His, charged ions), first-sphere polar, then "
+        "first-sphere chargeable, the farthest from the centers first."
     ),
 )
 @click.option(
