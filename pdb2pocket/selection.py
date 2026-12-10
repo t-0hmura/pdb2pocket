@@ -343,9 +343,11 @@ def classify_residues(
             units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell",
                               charged=_is_chargeable(res, amino_acids))
 
-    # First sphere: waters whose O is within 3.2 Å of a center N/O.
+    # First sphere: waters whose O is within 3.2 Å of a center N/O or within 2.8 Å of a
+    # center metal.
     if include_h2o:
-        for atom in _within(ns, center_np, WATER_CUTOFF):
+        for atom in (_within(ns, center_np, WATER_CUTOFF)
+                     + _within(ns, center_metals, METAL_COORD_CUTOFF)):
             res = atom.get_parent()
             fid = res.get_full_id()
             if is_water(res) and _element(atom) == "O" and fid not in center_ids:

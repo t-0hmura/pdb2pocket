@@ -146,7 +146,8 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     type=click.Choice(["rule", "radius"]), default="rule", show_default=True,
     help=(
         "Residue selection. 'rule': residues with a heavy atom within 3.5 angstrom of a center "
-        "heavy atom, waters whose O is within 3.2 angstrom of a center N/O, then salt-bridge partners "
+        "heavy atom, waters whose O is within 3.2 angstrom of a center N/O or 2.8 angstrom of a center "
+        "metal, then salt-bridge partners "
         "(4.0 angstrom) of the selected charged side chains, residues and waters coordinating selected "
         "metal ions, and hydrogen-bond partners (3.2 angstrom) of the centers and the selected side "
         "chains and waters; the main chain is kept only as peptide units on the side that touches a "

@@ -521,3 +521,20 @@ def test_proline_brought_for_a_proline_brings_its_own_n_side_neighbor(tmp_path):
     assert {("ALA", 2), ("PRO", 3), ("PRO", 4)} <= set(residues)
     assert _heavy_names(residues, ("ALA", 2)) == {"CA", "C", "O"}
     assert result["uncapped_boundaries"] == []
+
+
+def test_water_on_a_metal_center_is_first_sphere(tmp_path):
+    from Bio import PDB
+    from pdb2pocket.selection import classify_residues
+
+    rows = [("HETATM", "ZN", "ZN", 200, (0.0, 0.0, 0.0)), ("HETATM", "O", "HOH", 301, (2.1, 0.0, 0.0))]
+    path = tmp_path / "in.pdb"
+    path.write_text("".join(_atom_line(rec, i, name, resname, resseq, xyz, "ZN" if name == "ZN" else "O")
+                            for i, (rec, name, resname, resseq, xyz) in enumerate(rows, start=1))
+                    + "END\n", encoding="utf-8")
+    structure = PDB.PDBParser(QUIET=True).get_structure("s", str(path))
+    residues = {r.get_resname(): r for r in structure.get_residues()}
+    units, _ = classify_residues(structure, [residues["ZN"]], True)
+
+    water = units[residues["HOH"].get_full_id()]
+    assert (water.sphere, water.polar) == (1, True)
