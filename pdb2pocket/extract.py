@@ -1096,11 +1096,13 @@ def _rule_build(structure,
                 center_ids: Set[Tuple],
                 *,
                 report: bool = False,
-                amino_acids: Mapping[str, int] = AMINO_ACIDS):
+                amino_acids: Mapping[str, int] = AMINO_ACIDS,
+                nside_ids: Set[Tuple] = frozenset()):
     """Build the truncated model for a rule-based selection.
 
     ``unit_ids`` holds residue full-ids (an amino acid keeps its side chain) and
-    PeptideUnit main-chain pieces.
+    PeptideUnit main-chain pieces. ``nside_ids`` are kept like the N-side neighbor of a
+    PRO/HYP (several inputs: a neighbor that another input adds).
 
     Returns (selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, partial_ids).
     """
@@ -1116,12 +1118,17 @@ def _rule_build(structure,
     keep_ccap_ids |= kc
     before_pro = set(selected_ids)
     augment_proline_prev_neighbor(structure, selected_ids, report=report, repeat=True, amino_acids=amino_acids)
-    # A residue added only for the peptide bond into a PRO/HYP ring N keeps CA, C and O,
-    # like the N-side neighbor of a main-chain contact (no side chain, neutral).
-    for fid in selected_ids - before_pro:
-        if standard_resname(structure[fid[1]][fid[2]].child_dict[fid[3]]) not in {"PRO", "HYP"}:
+    selected_ids |= nside_ids
+    # A residue kept for the peptide bond into a PRO/HYP ring N keeps CA, C and O, like the
+    # N-side neighbor of a main-chain contact (no side chain, neutral), also when it is the
+    # C-side of a peptide unit; an end cap is kept whole.
+    pro_prev = set(_proline_prev_pass(structure, set(), selected_ids, amino_acids)) | set(nside_ids)
+    for fid in (selected_ids - before_pro) | (pro_prev & partial_ids):
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if standard_resname(res) not in {"PRO", "HYP"}:
             partial_ids.add(fid)
-            keep_names.setdefault(fid, set()).update(RULE_NSIDE_KEEP)
+            keep = {a.get_name() for a in res} if res.get_resname().strip() in CAP_RESNAMES else RULE_NSIDE_KEEP
+            keep_names.setdefault(fid, set()).update(keep)
     keep_ncap_ids |= _proline_terminal_ncaps(structure, selected_ids, amino_acids=amino_acids)
     skip_map = mark_atoms_to_skip(
         structure, selected_ids, center_ids, True, keep_ncap_ids, keep_ccap_ids,
@@ -1137,11 +1144,18 @@ def _rule_atom_count(structure, unit_ids, forced_ids, center_ids,
     selected_ids, skip_map, _, _, _ = _rule_build(
         structure, set(unit_ids), forced_ids, center_ids, amino_acids=amino_acids,
     )
-    kept = sum(
-        1 for fid in selected_ids
-        for a in structure[fid[1]][fid[2]].child_dict[fid[3]]
-        if a.get_name() not in skip_map.get(fid, set())
-    )
+    return _rule_model_count(structure, selected_ids, skip_map, add_linkh)
+
+
+def _rule_kept_atoms(structure, selected_ids, skip_map) -> List[PDB.Atom.Atom]:
+    """Input atoms that a built model keeps."""
+    return [a for fid in selected_ids for a in structure[fid[1]][fid[2]].child_dict[fid[3]]
+            if a.get_name() not in skip_map.get(fid, set())]
+
+
+def _rule_model_count(structure, selected_ids, skip_map, add_linkh: bool) -> int:
+    """Number of output atoms of a built model (cap hydrogens included when add_linkh)."""
+    kept = len(_rule_kept_atoms(structure, selected_ids, skip_map))
     if add_linkh:
         kept += len(compute_linkH_atoms(structure, selected_ids, skip_map))
     return kept
@@ -1821,71 +1835,86 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
         return uids
 
     merged: Dict[object, Unit] = {}
-    fill_rank: Dict[ResidueKey, Tuple[int, float]] = {}
-    fill_unit: Dict[ResidueKey, Unit] = {}
     for st, subs in zip(structs, subs_per_struct):
-        units, fill = classify_residues(st, subs, args.include_h2o, amino_acids=amino_acids)
+        units, _fill = classify_residues(st, subs, args.include_h2o, amino_acids=amino_acids)
         for uid, unit in units.items():
             key = uid_to_key(st, uid)
             seen = merged.get(key)
             if seen is None:
                 merged[key] = Unit(unit.sphere, unit.polar, unit.distance, unit.reason, unit.charged)
             else:
-                seen.sphere = min(seen.sphere, unit.sphere)
-                seen.polar = seen.polar or unit.polar
+                # As within one model: the first-sphere class wins, polar is merged within a sphere.
+                if unit.sphere < seen.sphere:
+                    seen.sphere, seen.polar = unit.sphere, unit.polar
+                elif unit.sphere == seen.sphere:
+                    seen.polar = seen.polar or unit.polar
                 seen.charged = seen.charged or unit.charged
                 seen.distance = min(seen.distance, unit.distance)
-        for fid, unit in fill:
-            key = _residue_key_from_fid(st, fid)
-            rank = (0 if unit.reason == "hydrogen bond" else 1, unit.distance)
-            if key not in fill_rank or rank < fill_rank[key]:
-                fill_rank[key] = rank
-                fill_unit[key] = unit
-    fill_keys = sorted((k for k in fill_rank if k not in merged), key=lambda k: (fill_rank[k], k))
 
     forced_keys: Set[ResidueKey] = set()
     if getattr(args, "selected_resn", ""):
         for st in structs:
             forced_keys |= {_residue_key_from_res(r) for r in resolve_substrate_residues(st, args.selected_resn)}
 
+    def build_all(keys, nside_keys=frozenset(), n_models=None):
+        built = []
+        for st, subs in list(zip(structs, subs_per_struct))[:n_models]:
+            centers = {r.get_full_id() for r in subs}
+            built.append((st, subs, centers, _rule_build(
+                st, set(keys_to_uids(st, keys).values()), _keys_to_fids(st, forced_keys), centers,
+                report=False, amino_acids=amino_acids, nside_ids=_keys_to_fids(st, nside_keys),
+            )))
+        return built
+
+    def build_union(keys, n_models=None):
+        """Build the models from ``keys`` and the disulfide partners and PRO/HYP N-side
+        neighbors that any model adds."""
+        union_keys: Set[ResidueKey] = set()
+        partial_keys: Set[ResidueKey] = set()
+        full_keys: Set[ResidueKey] = set()
+        nside_keys: Set[ResidueKey] = set()
+        for st, _subs, centers, (sel, _skip, _kn, _kc, partial) in build_all(keys):
+            union_keys |= _fids_to_keys(st, sel - centers)
+            partial_keys |= _fids_to_keys(st, partial)
+            full_keys |= _fids_to_keys(st, sel - partial)
+            nside_keys |= _fids_to_keys(st, set(_proline_prev_pass(st, set(), sel, amino_acids)))
+        partial_keys -= full_keys
+        peptide = {k for k in keys if isinstance(k, PeptideUnit)}
+        return build_all((union_keys - partial_keys) | (keys & partial_keys) | peptide,
+                         nside_keys - full_keys, n_models)
+
     st0 = structs[0]
     key2fid0, _ = _build_key_maps(st0)
-    centers0 = {r.get_full_id() for r in subs_per_struct[0]}
-    forced0 = _keys_to_fids(st0, forced_keys)
     uid0 = keys_to_uids(st0, merged)
     units0 = {uid0[k]: u for k, u in merged.items()}
-    fill0 = [(key2fid0[k], fill_unit[k]) for k in fill_keys]
+
+    def count0(ids, add_linkh):
+        # The atom budget is checked on model #1 of the merged selection.
+        _st, _subs, _centers, (sel, skip, _kn, _kc, _p) = build_union({uid_to_key(st0, u) for u in ids}, 1)[0]
+        return _rule_model_count(st0, sel, skip, add_linkh)
+
+    def fill0(ids):
+        # --min-atoms candidates bonded to the models left after the removals, merged by residue.
+        rank: Dict[ResidueKey, Tuple[int, float]] = {}
+        best: Dict[ResidueKey, Unit] = {}
+        for st, subs, _centers, (sel, skip, _kn, _kc, partial) in build_union({uid_to_key(st0, u) for u in ids}):
+            _units, fill = classify_residues(st, subs, args.include_h2o, amino_acids=amino_acids,
+                                             kept_atoms=_rule_kept_atoms(st, sel, skip), exclude_ids=sel - partial)
+            for fid, unit in fill:
+                key = _residue_key_from_fid(st, fid)
+                r = (0 if unit.reason == "hydrogen bond" else 1, unit.distance)
+                if key not in rank or r < rank[key]:
+                    rank[key], best[key] = r, unit
+        return [(key2fid0[k], best[k]) for k in sorted((k for k in rank if k not in merged), key=lambda k: (rank[k], k))]
+
     unit_ids0, n_atoms, removed, added = fit_atom_range(
-        units0, fill0,
-        lambda ids: _rule_atom_count(st0, ids, forced0, centers0, args.add_linkh, amino_acids=amino_acids),
-        args.max_atoms, args.min_atoms,
+        units0, fill0, lambda ids: count0(ids, args.add_linkh),
+        args.max_atoms, args.min_atoms, count_kept=lambda ids: count0(ids, False),
     )
     _report_rule_selection(st0, units0, unit_ids0, removed, added, n_atoms,
                            args.max_atoms, args.min_atoms, tag="[extract:multi]")
     unit_keys = {uid_to_key(st0, u) for u in unit_ids0}
-    peptide_keys = {k for k in unit_keys if isinstance(k, PeptideUnit)}
-
-    def build_all(keys):
-        built = []
-        for st, subs in zip(structs, subs_per_struct):
-            centers = {r.get_full_id() for r in subs}
-            built.append((st, centers, _rule_build(
-                st, set(keys_to_uids(st, keys).values()), _keys_to_fids(st, forced_keys), centers,
-                report=False, amino_acids=amino_acids,
-            )))
-        return built
-
-    # Union the per-model selections (disulfide and PRO/HYP neighbors), then rebuild.
-    first = build_all(unit_keys)
-    union_keys: Set[ResidueKey] = set()
-    partial_keys: Set[ResidueKey] = set()
-    full_keys: Set[ResidueKey] = set()
-    for st, centers, (sel, _skip, _kn, _kc, partial) in first:
-        union_keys |= _fids_to_keys(st, sel - centers)
-        partial_keys |= _fids_to_keys(st, partial)
-        full_keys |= _fids_to_keys(st, sel - partial)
-    partial_keys -= full_keys
-    final = build_all((union_keys - partial_keys) | (unit_keys & partial_keys) | peptide_keys)
+    final = [(st, centers, built) for st, _subs, centers, built in build_union(unit_keys)]
 
     selected_ids_per_struct: List[Set[Tuple]] = []
     skip_maps_per_struct: List[Dict[Tuple, Set[str]]] = []
@@ -2321,14 +2350,26 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
             forced_ids: Set[Tuple] = set()
             if getattr(args, "selected_resn", ""):
                 forced_ids = {r.get_full_id() for r in resolve_substrate_residues(complex_struct, args.selected_resn)}
-            units, fill = classify_residues(
+            units, _fill = classify_residues(
                 complex_struct, substrate_residues, args.include_h2o, amino_acids=amino_acids,
             )
+
+            def fill(ids):
+                # --min-atoms candidates bonded to the model left after the removals
+                sel, skip, _, _, partial = _rule_build(complex_struct, set(ids), forced_ids, substrate_ids,
+                                                       amino_acids=amino_acids)
+                return classify_residues(
+                    complex_struct, substrate_residues, args.include_h2o, amino_acids=amino_acids,
+                    kept_atoms=_rule_kept_atoms(complex_struct, sel, skip), exclude_ids=sel - partial,
+                )[1]
+
             unit_ids, n_atoms, removed, added = fit_atom_range(
                 units, fill,
                 lambda ids: _rule_atom_count(complex_struct, ids, forced_ids, substrate_ids,
                                              args.add_linkh, amino_acids=amino_acids),
                 args.max_atoms, args.min_atoms,
+                count_kept=lambda ids: _rule_atom_count(complex_struct, ids, forced_ids, substrate_ids,
+                                                        False, amino_acids=amino_acids),
             )
             _report_rule_selection(complex_struct, units, unit_ids, removed, added, n_atoms,
                                    args.max_atoms, args.min_atoms)
