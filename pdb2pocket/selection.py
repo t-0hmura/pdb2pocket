@@ -59,10 +59,17 @@ class Unit:
     polar: bool          # polar contact with its partner (see module docstring)
     distance: float      # shortest heavy-atom distance to the centers (Å)
     reason: str
+    charged: bool = False  # ASP/GLU/LYS/ARG/HIS
 
     @property
     def tier(self) -> int:
         return (0 if self.sphere == 2 else 2) + (1 if self.polar else 0)
+
+    @property
+    def removal_key(self) -> Tuple[int, bool, float]:
+        """Sort key for removal: by tier; in the first-sphere polar tier the charged
+        residues go last; within each group the farthest from the centers first."""
+        return (self.tier, self.tier == 3 and self.charged, -self.distance)
 
 
 def _element(atom: PDB.Atom.Atom) -> str:
@@ -174,7 +181,8 @@ def classify_residues(
         if fid in center_ids or is_water(res):
             continue
         if fid not in units:
-            units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell")
+            units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell",
+                              charged=bool(_charged_atoms(res)[0]))
         if standard_resname(res) in amino_acids and atom.get_name() in BACKBONE_HEAVY:
             backbone_contact_ids.add(fid)
 
@@ -205,7 +213,8 @@ def classify_residues(
                 continue
             osign, ocharged = _charged_atoms(other)
             if osign == -sign and any(atom is a for a in ocharged):
-                units[ofid] = Unit(sphere=2, polar=True, distance=distance(other), reason="salt bridge")
+                units[ofid] = Unit(sphere=2, polar=True, distance=distance(other), reason="salt bridge",
+                                   charged=True)
 
     # Second sphere: residues and waters that coordinate a selected metal ion.
     metals = list(center_metals)
@@ -223,7 +232,8 @@ def classify_residues(
         if fid in units:
             units[fid].polar = True
         else:
-            units[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="metal coordination")
+            units[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="metal coordination",
+                              charged=bool(_charged_atoms(res)[0]))
 
     def kept_main_chain(res, atom, main_chain_kept: bool) -> bool:
         """False for a main-chain atom that the model drops."""
@@ -279,7 +289,8 @@ def fit_atom_range(
     included) of the model built from the centers, the forced residues and
     ``unit_ids``. Above ``max_atoms``, units are removed by tier
     (second sphere nonpolar → second sphere polar → first sphere nonpolar →
-    first sphere polar), the farthest from the centers first. Below
+    first sphere polar, with the charged residues of the last tier at its end),
+    the farthest from the centers first. Below
     ``min_atoms``, ``fill_candidates`` are added in order while the model stays
     within ``max_atoms``.
 
@@ -291,7 +302,7 @@ def fit_atom_range(
     added: List[Tuple[Tuple, Unit]] = []
 
     if n_atoms > max_atoms:
-        order = sorted(units.items(), key=lambda kv: (kv[1].tier, -kv[1].distance, kv[0]))
+        order = sorted(units.items(), key=lambda kv: (kv[1].removal_key, kv[0]))
         for fid, unit in order:
             current.discard(fid)
             removed.append((fid, unit))

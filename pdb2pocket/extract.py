@@ -158,7 +158,7 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     help=(
         "Largest model (all atoms, cap hydrogens included) for --selection rule. Above it, "
         "residues are removed: second-sphere nonpolar, second-sphere polar, first-sphere nonpolar, "
-        "then first-sphere polar, the farthest from the centers first."
+        "then first-sphere polar (charged residues last), the farthest from the centers first."
     ),
 )
 @click.option(
@@ -1780,7 +1780,7 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
             key = _residue_key_from_fid(st, fid)
             seen = merged.get(key)
             if seen is None:
-                merged[key] = Unit(unit.sphere, unit.polar, unit.distance, unit.reason)
+                merged[key] = Unit(unit.sphere, unit.polar, unit.distance, unit.reason, unit.charged)
             else:
                 seen.sphere = min(seen.sphere, unit.sphere)
                 seen.polar = seen.polar or unit.polar

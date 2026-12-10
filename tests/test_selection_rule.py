@@ -213,3 +213,16 @@ def test_fill_candidates_keep_atoms_in_the_model(tmp_path):
         assert side, f"{res.get_resname()} {fid[3][1]} has no atom left without its main chain"
         if unit.reason == "hydrogen bond":
             assert any(a.element in ("N", "O") for a in side)
+
+
+def test_fit_atom_range_removes_charged_first_sphere_polar_last():
+    units = {
+        "glu_far": Unit(1, True, 3.0, "shell", charged=True),
+        "ser_near": Unit(1, True, 2.0, "shell"),
+        "second_charged": Unit(2, True, 5.0, "salt bridge", charged=True),
+        "second_plain": Unit(2, True, 4.0, "salt bridge"),
+    }
+
+    kept, n_atoms, removed, _ = fit_atom_range(units, [], lambda ids: 10 * len(ids), max_atoms=10, min_atoms=0)
+    assert [fid for fid, _ in removed] == ["second_charged", "second_plain", "ser_near"]
+    assert kept == {"glu_far"}
