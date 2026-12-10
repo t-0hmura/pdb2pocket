@@ -244,10 +244,10 @@ def compute_charge_summary(structure,
         key = _residue_key_from_res(res)
         if rn in WATER_RES:
             q = 0.0
-        elif fid in neutral_ids:
-            q = 0.0  # main-chain fragment without its side chain (--selection rule)
         elif rn in amino_acids:
-            q = float(amino_acids[rn])
+            # A main-chain fragment without its side chain (--selection rule) is neutral
+            # apart from a kept terminal group.
+            q = 0.0 if fid in neutral_ids else float(amino_acids[rn])
             # Terminal-cap charge: a residue at a true chain terminus whose
             # terminal cap is KEPT (keep_ncap_ids / keep_ccap_ids from the
             # truncation logic) carries an ionized-terminus formal charge that

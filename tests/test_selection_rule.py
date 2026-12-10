@@ -6,11 +6,19 @@ import pytest
 from click.testing import CliRunner
 
 from pdb2pocket.extract import cli, extract_api
-from pdb2pocket.selection import Unit, fit_atom_range
+from pdb2pocket.selection import PeptideUnit, Unit, fit_atom_range
 from test_extract_boundary import _PEPTIDE, _atom_line
 
 # A center carbon 3.0 Å from the ALA 2 main-chain O and from no other heavy atom.
 BACKBONE_SITE = (10.259, 3.981, -5.061)
+# A center carbon within 3.5 Å of the ASP 3 OD1 only; ASP 3 OD1/OD2 are 2.9-3.0 Å from the ALA 2 N.
+ASP_SITE = (5.623, 8.381, -0.518)
+# A center carbon 3.0 Å from the GLY 6 N and at least 3.8 Å from every other heavy atom.
+GLY_SITE = (17.716, 8.438, 5.476)
+# A water 2.9 Å from the ALA 13 main-chain O (at least 4.0 Å from other heavy atoms) and a
+# center O 3.0 Å from that water (at least 4.9 Å from the peptide).
+CO_WATER = (21.678, -4.866, 24.926)
+CO_CENTER = (19.245, -3.635, 26.178)
 # A center carbon 3.2–3.4 Å from the GLU 12 carboxylate; LYS 14 NZ (salt bridge
 # with GLU 12, 2.7 Å) is 4.7 Å away.
 GLU_SITE = (25.065, -3.546, 17.205)
@@ -47,18 +55,98 @@ def _n_atoms(path):
                if line.startswith(("ATOM", "HETATM")))
 
 
-def test_main_chain_contact_keeps_peptide_bonds_and_neutral_neighbors(tmp_path):
+def _heavy_names(residues, key):
+    return {a for a in residues[key] if not a.startswith("H")}
+
+
+def test_main_chain_contact_keeps_only_the_peptide_unit_on_that_side(tmp_path):
+    # The ALA 2 O touches the center: only the peptide unit ALA 2 C(=O)-ASP 3 N(H) is kept,
+    # not the one to MET 1.
     source = _write(tmp_path / "in.pdb", [("C1", BACKBONE_SITE)])
     output = tmp_path / "model.pdb"
     result = extract_api([str(source)], "LIG", [str(output)])
 
     residues = _residues(output)
-    assert set(residues) == {("MET", 1), ("ALA", 2), ("ASP", 3)}
-    assert {"N", "CA", "C", "O", "CB"} <= set(residues[("ALA", 2)])
-    assert {a for a in residues[("MET", 1)] if not a.startswith("H")} == {"CA", "C", "O"}
-    assert {a for a in residues[("ASP", 3)] if not a.startswith("H")} == {"N", "CA"}
+    assert set(residues) == {("ALA", 2), ("ASP", 3)}
+    assert _heavy_names(residues, ("ALA", 2)) == {"CA", "C", "O", "CB"}
+    assert _heavy_names(residues, ("ASP", 3)) == {"N", "CA"}
     assert result["charge_summary"]["total_charge"] == 0  # ASP 3 is a neutral main-chain fragment
     assert result["uncapped_boundaries"] == []
+
+
+def test_main_chain_hydrogen_bonds_keep_one_peptide_unit(tmp_path):
+    # N-H: the ALA 2 N donates to the ASP 3 carboxylate (first sphere), so the unit
+    # MET 1 C(=O)-ALA 2 N(H) is kept, without the ALA 2 side chain.
+    source = _write(tmp_path / "in.pdb", [("C1", ASP_SITE)])
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(source)], "LIG", [str(output)])
+    residues = _residues(output)
+    assert set(residues) == {("MET", 1), ("ALA", 2), ("ASP", 3)}
+    assert _heavy_names(residues, ("MET", 1)) == {"CA", "C", "O"}
+    assert _heavy_names(residues, ("ALA", 2)) == {"N", "CA"}
+    assert _heavy_names(residues, ("ASP", 3)) == {"CB", "CG", "OD1", "OD2"}
+    assert result["charge_summary"]["total_charge"] == -1
+
+    # C=O: a first-sphere water binds the ALA 13 O, so the unit ALA 13 C(=O)-LYS 14 N(H)
+    # is kept, without either side chain.
+    source = _write(tmp_path / "co.pdb", [("O1", CO_CENTER)], waters=[CO_WATER])
+    output = tmp_path / "co_model.pdb"
+    result = extract_api([str(source)], "LIG", [str(output)])
+    residues = _residues(output)
+    assert set(residues) == {("ALA", 13), ("LYS", 14), ("HOH", 301)}
+    assert _heavy_names(residues, ("ALA", 13)) == {"CA", "C", "O"}
+    assert _heavy_names(residues, ("LYS", 14)) == {"N", "CA"}
+    assert result["charge_summary"]["total_charge"] == 0  # LYS 14 is a neutral main-chain fragment
+
+
+def test_glycine_enters_through_a_peptide_unit(tmp_path):
+    from Bio import PDB
+
+    from pdb2pocket.residue_data import AMINO_ACIDS
+    from pdb2pocket.selection import classify_residues
+
+    source = _write(tmp_path / "in.pdb", [("C1", GLY_SITE)])
+    structure = PDB.PDBParser(QUIET=True).get_structure("s", str(source))
+    center = [r for r in structure.get_residues() if r.get_resname() == "LIG"]
+    units, _fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
+    assert [type(u) for u in units] == [PeptideUnit]
+    (unit, info), = units.items()
+    names = [structure[f[1]][f[2]].child_dict[f[3]].get_resname() for f in (unit.n_side, unit.c_side)]
+    assert names == ["LYS", "GLY"] and (info.sphere, info.polar) == (1, False)
+
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(source)], "LIG", [str(output)])
+    residues = _residues(output)
+    assert set(residues) == {("LYS", 5), ("GLY", 6)}
+    assert _heavy_names(residues, ("LYS", 5)) == {"CA", "C", "O"}
+    assert _heavy_names(residues, ("GLY", 6)) == {"N", "CA"}
+    assert result["charge_summary"]["total_charge"] == 0  # LYS 5 has no side chain
+
+
+def test_hydrogen_bond_partner_is_a_second_sphere_polar_unit(tmp_path):
+    from Bio import PDB
+
+    from pdb2pocket.residue_data import AMINO_ACIDS
+    from pdb2pocket.selection import classify_residues
+
+    # W301 binds the center O (first sphere), W302 binds W301 (second sphere), W303 binds
+    # only W302 (two hops: a --min-atoms candidate, not a unit).
+    ligand = [("O1", (40.0, 40.0, 40.0)), ("C1", (41.4, 40.0, 40.0))]
+    waters = [(40.0, 40.0, 37.0), (40.0, 40.0, 34.0), (40.0, 40.0, 31.0)]
+    source = _write(tmp_path / "in.pdb", ligand, waters=waters)
+    structure = PDB.PDBParser(QUIET=True).get_structure("s", str(source))
+    center = [r for r in structure.get_residues() if r.get_resname() == "LIG"]
+    units, fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
+    by_seq = {f[3][1]: u for f, u in units.items()}
+    assert set(by_seq) == {301, 302}
+    assert (by_seq[301].sphere, by_seq[301].reason) == (1, "water")
+    assert (by_seq[302].sphere, by_seq[302].polar, by_seq[302].reason) == (2, True, "hydrogen bond")
+    assert by_seq[302].tier == 1  # second sphere, polar
+    assert fill[0][0][3][1] == 303
+
+    output = tmp_path / "model.pdb"
+    extract_api([str(source)], "LIG", [str(output)])
+    assert set(_residues(output)) == {("HOH", 301), ("HOH", 302)}
 
 
 def test_first_sphere_side_chain_and_salt_bridge_partner(tmp_path):
@@ -170,7 +258,7 @@ def test_two_structures_share_one_rule_selection(tmp_path):
 
     first, second = (_residues(p) for p in outputs)
     assert first == second
-    assert set(first) == {("MET", 1), ("ALA", 2), ("ASP", 3)}
+    assert set(first) == {("ALA", 2), ("ASP", 3)}
     assert result["charge_summary"]["total_charge"] == 0
 
 
@@ -204,7 +292,7 @@ def test_fill_candidates_keep_atoms_in_the_model(tmp_path):
     source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
     structure = PDB.PDBParser(QUIET=True).get_structure("s", str(source))
     center = [r for r in structure.get_residues() if r.get_resname() == "LIG"]
-    units, _bb, fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
+    units, fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
 
     assert fill
     for fid, unit in fill:
@@ -238,7 +326,7 @@ def test_chargeable_residues_are_classified_by_type(tmp_path):
     source = _write(tmp_path / "in.pdb", [("C1", GLU_SITE)])
     structure = PDB.PDBParser(QUIET=True).get_structure("s", str(source))
     center = [r for r in structure.get_residues() if r.get_resname() == "LIG"]
-    units, _bb, _fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
+    units, _fill = classify_residues(structure, center, True, amino_acids=AMINO_ACIDS)
     by_name = {structure[f[1]][f[2]].child_dict[f[3]].get_resname(): u for f, u in units.items()}
     assert by_name["GLU"].tier == 5   # first sphere, chargeable
     assert by_name["LYS"].tier == 3   # second sphere (salt bridge), chargeable

@@ -1011,64 +1011,45 @@ def _proline_terminal_ncaps(structure, selected_ids: Set[Tuple], *, amino_acids:
     return _center_terminal_caps(structure, pro_ids, amino_acids=amino_acids)[0]
 
 
-#   Rule-based selection (--selection rule): keep only the main chain that touches the centers
+#   Rule-based selection (--selection rule): keep only the main chain of the chosen peptide units
 
 RULE_NSIDE_KEEP: Set[str] = {"CA", "HA", "HA2", "HA3", "C", "O"}
 RULE_CSIDE_KEEP: Set[str] = {"N", "H", "HN", "CA", "HA", "HA2", "HA3"}
+RULE_CTERM_KEEP: Set[str] = RULE_NSIDE_KEEP | {"OXT"}
+RULE_NTERM_KEEP: Set[str] = RULE_CSIDE_KEEP | {"H1", "H2", "H3"}
 
 
-def _peptide_neighbors(structure, fid: Tuple, *, amino_acids: Mapping[str, int] = AMINO_ACIDS):
-    """Return the peptide-bonded (N-side, C-side) amino-acid neighbors of a residue, or None."""
-    chain = structure[fid[1]][fid[2]]
-    residues: List[PDB.Residue.Residue] = list(chain.get_residues())
-    idx = next(i for i, r in enumerate(residues) if r.get_full_id() == fid)
-    cur = residues[idx]
-    prev_res = next((residues[j] for j in range(idx - 1, -1, -1)
-                     if standard_resname(residues[j]) in amino_acids), None)
-    next_res = next((residues[j] for j in range(idx + 1, len(residues))
-                     if standard_resname(residues[j]) in amino_acids), None)
-    if prev_res is not None and not are_peptide_adjacent(prev_res, cur, amino_acids=amino_acids):
-        prev_res = None
-    if next_res is not None and not are_peptide_adjacent(cur, next_res, amino_acids=amino_acids):
-        next_res = None
-    return prev_res, next_res
-
-
-def add_rule_backbone_neighbors(structure,
-                                selected_ids: Set[Tuple],
-                                backbone_contact_ids: Set[Tuple],
-                                center_ids: Set[Tuple],
-                                *,
-                                amino_acids: Mapping[str, int] = AMINO_ACIDS):
+def add_rule_peptides(structure, selected_ids: Set[Tuple], peptides: Iterable):
     """
-    Keep the main chain of residues whose main chain touches the centers, with the
-    peptide bonds to both neighbors: the N-side neighbor keeps CA, C and O, the
-    C-side neighbor keeps N, H and CA. A neighbor added only for this keeps no side
-    chain (PRO/HYP keep the ring) and counts as neutral.
+    Keep the main chain of the chosen peptide units. A unit keeps CA, C and O of its
+    N-side residue and N, H and CA of its C-side residue; a unit at a chain end or break
+    keeps the terminal group of its one residue (CA, C, O, OXT, or N, H1-H3 and CA). A
+    residue added only for these keeps no side chain (PRO/HYP keep the ring) and counts
+    as neutral.
 
     Returns (keep_ncap_ids, keep_ccap_ids, partial_ids, keep_names).
     """
+    from pdb2pocket.selection import unit_sort_key
+
     keep_ncap_ids: Set[Tuple] = set()
     keep_ccap_ids: Set[Tuple] = set()
     partial_ids: Set[Tuple] = set()
     keep_names: Dict[Tuple, Set[str]] = {}
-    for fid in _sorted_fids_by_file_order(structure, backbone_contact_ids):
-        if fid in center_ids:
-            continue
-        keep_names.setdefault(fid, set()).update(BACKBONE_ATOMS)
-        prev_res, next_res = _peptide_neighbors(structure, fid, amino_acids=amino_acids)
-        for neighbor, keep, caps in ((prev_res, RULE_NSIDE_KEEP, keep_ncap_ids),
-                                     (next_res, RULE_CSIDE_KEEP, keep_ccap_ids)):
-            if neighbor is None:
-                caps.add(fid)
+    for unit in sorted(peptides, key=unit_sort_key):
+        n_keep = RULE_NSIDE_KEEP if unit.c_side is not None else RULE_CTERM_KEEP
+        c_keep = RULE_CSIDE_KEEP if unit.n_side is not None else RULE_NTERM_KEEP
+        for fid, keep in ((unit.n_side, n_keep), (unit.c_side, c_keep)):
+            if fid is None:
                 continue
-            nfid = neighbor.get_full_id()
-            if nfid not in selected_ids:
-                selected_ids.add(nfid)
-                if standard_resname(neighbor) not in {"PRO", "HYP"}:
-                    partial_ids.add(nfid)
-            keep_names.setdefault(nfid, set()).update(keep)
-    partial_ids -= backbone_contact_ids
+            if fid not in selected_ids:
+                selected_ids.add(fid)
+                if standard_resname(structure[fid[1]][fid[2]].child_dict[fid[3]]) not in {"PRO", "HYP"}:
+                    partial_ids.add(fid)
+            keep_names.setdefault(fid, set()).update(keep)
+        if unit.c_side is None:
+            keep_ccap_ids.add(unit.n_side)
+        if unit.n_side is None:
+            keep_ncap_ids.add(unit.c_side)
     return keep_ncap_ids, keep_ccap_ids, partial_ids, keep_names
 
 
@@ -1087,24 +1068,27 @@ def apply_rule_backbone(structure,
 
 
 def _rule_build(structure,
-                unit_ids: Set[Tuple],
+                unit_ids: Set,
                 forced_ids: Set[Tuple],
                 center_ids: Set[Tuple],
-                backbone_contact_ids: Set[Tuple],
                 *,
                 report: bool = False,
                 amino_acids: Mapping[str, int] = AMINO_ACIDS):
     """Build the truncated model for a rule-based selection.
 
+    ``unit_ids`` holds residue full-ids (an amino acid keeps its side chain) and
+    PeptideUnit main-chain pieces.
+
     Returns (selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, partial_ids).
     """
-    selected_ids: Set[Tuple] = set(center_ids) | set(forced_ids) | set(unit_ids)
+    from pdb2pocket.selection import PeptideUnit
+
+    peptides = [u for u in unit_ids if isinstance(u, PeptideUnit)]
+    residue_ids = {u for u in unit_ids if not isinstance(u, PeptideUnit)}
+    selected_ids: Set[Tuple] = set(center_ids) | set(forced_ids) | residue_ids
     augment_disulfides(structure, selected_ids)
     keep_ncap_ids, keep_ccap_ids = _center_terminal_caps(structure, center_ids, amino_acids=amino_acids)
-    kn, kc, partial_ids, keep_names = add_rule_backbone_neighbors(
-        structure, selected_ids, backbone_contact_ids & selected_ids, center_ids,
-        amino_acids=amino_acids,
-    )
+    kn, kc, partial_ids, keep_names = add_rule_peptides(structure, selected_ids, peptides)
     keep_ncap_ids |= kn
     keep_ccap_ids |= kc
     before_pro = set(selected_ids)
@@ -1124,12 +1108,11 @@ def _rule_build(structure,
     return selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, partial_ids
 
 
-def _rule_atom_count(structure, unit_ids, forced_ids, center_ids, backbone_contact_ids,
+def _rule_atom_count(structure, unit_ids, forced_ids, center_ids,
                      add_linkh: bool, *, amino_acids: Mapping[str, int] = AMINO_ACIDS) -> int:
     """Number of output atoms (cap hydrogens included when add_linkh) of a rule-based model."""
     selected_ids, skip_map, _, _, _ = _rule_build(
-        structure, set(unit_ids), forced_ids, center_ids, backbone_contact_ids,
-        amino_acids=amino_acids,
+        structure, set(unit_ids), forced_ids, center_ids, amino_acids=amino_acids,
     )
     kept = sum(
         1 for fid in selected_ids
@@ -1141,6 +1124,19 @@ def _rule_atom_count(structure, unit_ids, forced_ids, center_ids, backbone_conta
     return kept
 
 
+def _fmt_unit(structure, uid) -> str:
+    """Residue tag of a unit id, or the residues of a peptide unit."""
+    from pdb2pocket.selection import PeptideUnit
+
+    if not isinstance(uid, PeptideUnit):
+        return _fmt_fid(structure, uid)
+    if uid.n_side is not None and uid.c_side is not None:
+        return f"peptide bond {_fmt_fid(structure, uid.n_side)} - {_fmt_fid(structure, uid.c_side)}"
+    if uid.n_side is not None:
+        return f"C-terminal group of {_fmt_fid(structure, uid.n_side)}"
+    return f"N-terminal group of {_fmt_fid(structure, uid.c_side)}"
+
+
 def _report_rule_selection(structure, units, unit_ids, removed, added, n_atoms, max_atoms, min_atoms,
                            tag: str = "[extract]") -> None:
     from pdb2pocket.selection import TIER_NAMES
@@ -1150,7 +1146,7 @@ def _report_rule_selection(structure, units, unit_ids, removed, added, n_atoms, 
                tag, first, len(units) - first)
     for fid, unit in removed:
         _echo_info("%s   removed %s (%s, %.2f angstrom) to stay within --max-atoms %d.",
-                   tag, _fmt_fid(structure, fid), TIER_NAMES[unit.tier], unit.distance, max_atoms)
+                   tag, _fmt_unit(structure, fid), TIER_NAMES[unit.tier], unit.distance, max_atoms)
     for fid, unit in added:
         _echo_info("%s   added %s (%s, %.2f angstrom) to reach --min-atoms %d.",
                    tag, _fmt_fid(structure, fid), unit.reason, unit.distance, min_atoms)
@@ -1776,16 +1772,38 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
     Returns (selected_ids_per_struct, skip_maps_per_struct, substrate_idsets_per_struct,
     keep_ncap_union, keep_ccap_union, neutral_keys).
     """
-    from pdb2pocket.selection import Unit, classify_residues, fit_atom_range
+    from pdb2pocket.selection import PeptideUnit, Unit, classify_residues, fit_atom_range
 
-    merged: Dict[ResidueKey, Unit] = {}
-    bb_keys: Set[ResidueKey] = set()
+    def uid_to_key(st, uid):
+        if isinstance(uid, PeptideUnit):
+            return PeptideUnit(*(None if f is None else _residue_key_from_fid(st, f)
+                                 for f in (uid.n_side, uid.c_side)))
+        return _residue_key_from_fid(st, uid)
+
+    def key_to_uid(key2fid, key):
+        """The unit id of a key in one structure, or None when a residue is missing."""
+        if isinstance(key, PeptideUnit):
+            sides = [None if r is None else key2fid.get(r) for r in (key.n_side, key.c_side)]
+            if any(r is not None and f is None for r, f in zip((key.n_side, key.c_side), sides)):
+                return None
+            return PeptideUnit(*sides)
+        return key2fid.get(key)
+
+    def keys_to_uids(st, keys):
+        key2fid, _ = _build_key_maps(st)
+        uids = {k: key_to_uid(key2fid, k) for k in keys}
+        missing = [k for k, u in uids.items() if u is None]
+        if missing:
+            raise ValueError(f"Some residues not found in structure: {missing[:5]}{' ...' if len(missing)>5 else ''}")
+        return uids
+
+    merged: Dict[object, Unit] = {}
     fill_rank: Dict[ResidueKey, Tuple[int, float]] = {}
     fill_unit: Dict[ResidueKey, Unit] = {}
     for st, subs in zip(structs, subs_per_struct):
-        units, bb_ids, fill = classify_residues(st, subs, args.include_h2o, amino_acids=amino_acids)
-        for fid, unit in units.items():
-            key = _residue_key_from_fid(st, fid)
+        units, fill = classify_residues(st, subs, args.include_h2o, amino_acids=amino_acids)
+        for uid, unit in units.items():
+            key = uid_to_key(st, uid)
             seen = merged.get(key)
             if seen is None:
                 merged[key] = Unit(unit.sphere, unit.polar, unit.distance, unit.reason, unit.charged)
@@ -1793,7 +1811,6 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
                 seen.sphere = min(seen.sphere, unit.sphere)
                 seen.polar = seen.polar or unit.polar
                 seen.distance = min(seen.distance, unit.distance)
-        bb_keys |= _fids_to_keys(st, bb_ids)
         for fid, unit in fill:
             key = _residue_key_from_fid(st, fid)
             rank = (0 if unit.reason == "hydrogen bond" else 1, unit.distance)
@@ -1811,25 +1828,26 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
     key2fid0, _ = _build_key_maps(st0)
     centers0 = {r.get_full_id() for r in subs_per_struct[0]}
     forced0 = _keys_to_fids(st0, forced_keys)
-    bb0 = _keys_to_fids(st0, bb_keys)
-    units0 = {key2fid0[k]: u for k, u in merged.items()}
+    uid0 = keys_to_uids(st0, merged)
+    units0 = {uid0[k]: u for k, u in merged.items()}
     fill0 = [(key2fid0[k], fill_unit[k]) for k in fill_keys]
     unit_ids0, n_atoms, removed, added = fit_atom_range(
         units0, fill0,
-        lambda ids: _rule_atom_count(st0, ids, forced0, centers0, bb0, args.add_linkh, amino_acids=amino_acids),
+        lambda ids: _rule_atom_count(st0, ids, forced0, centers0, args.add_linkh, amino_acids=amino_acids),
         args.max_atoms, args.min_atoms,
     )
     _report_rule_selection(st0, units0, unit_ids0, removed, added, n_atoms,
                            args.max_atoms, args.min_atoms, tag="[extract:multi]")
-    unit_keys = _fids_to_keys(st0, unit_ids0)
+    unit_keys = {uid_to_key(st0, u) for u in unit_ids0}
+    peptide_keys = {k for k in unit_keys if isinstance(k, PeptideUnit)}
 
-    def build_all(keys: Set[ResidueKey]):
+    def build_all(keys):
         built = []
         for st, subs in zip(structs, subs_per_struct):
             centers = {r.get_full_id() for r in subs}
             built.append((st, centers, _rule_build(
-                st, _keys_to_fids(st, keys), _keys_to_fids(st, forced_keys), centers,
-                _keys_to_fids(st, bb_keys), report=False, amino_acids=amino_acids,
+                st, set(keys_to_uids(st, keys).values()), _keys_to_fids(st, forced_keys), centers,
+                report=False, amino_acids=amino_acids,
             )))
         return built
 
@@ -1843,7 +1861,7 @@ def _rule_multi(structs, subs_per_struct, args, *, amino_acids: Mapping[str, int
         partial_keys |= _fids_to_keys(st, partial)
         full_keys |= _fids_to_keys(st, sel - partial)
     partial_keys -= full_keys
-    final = build_all((union_keys - partial_keys) | (unit_keys & partial_keys))
+    final = build_all((union_keys - partial_keys) | (unit_keys & partial_keys) | peptide_keys)
 
     selected_ids_per_struct: List[Set[Tuple]] = []
     skip_maps_per_struct: List[Dict[Tuple, Set[str]]] = []
@@ -2279,19 +2297,19 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
             forced_ids: Set[Tuple] = set()
             if getattr(args, "selected_resn", ""):
                 forced_ids = {r.get_full_id() for r in resolve_substrate_residues(complex_struct, args.selected_resn)}
-            units, backbone_contact_ids, fill = classify_residues(
+            units, fill = classify_residues(
                 complex_struct, substrate_residues, args.include_h2o, amino_acids=amino_acids,
             )
             unit_ids, n_atoms, removed, added = fit_atom_range(
                 units, fill,
                 lambda ids: _rule_atom_count(complex_struct, ids, forced_ids, substrate_ids,
-                                             backbone_contact_ids, args.add_linkh, amino_acids=amino_acids),
+                                             args.add_linkh, amino_acids=amino_acids),
                 args.max_atoms, args.min_atoms,
             )
             _report_rule_selection(complex_struct, units, unit_ids, removed, added, n_atoms,
                                    args.max_atoms, args.min_atoms)
             selected_ids, skip_map, keep_ncap_ids, keep_ccap_ids, neutral_ids = _rule_build(
-                complex_struct, unit_ids, forced_ids, substrate_ids, backbone_contact_ids,
+                complex_struct, unit_ids, forced_ids, substrate_ids,
                 report=True, amino_acids=amino_acids,
             )
             raw = sum(len(complex_struct[f[1]][f[2]].child_dict[f[3]]) for f in selected_ids)

@@ -4,15 +4,18 @@ Rule-based residue selection with an atom-count range (``--selection rule``).
 The first coordination sphere is every residue with a heavy atom within 3.5 Å
 of a center heavy atom plus every water whose O is within 3.2 Å of a center
 N/O; the second sphere adds salt-bridge partners of the selected charged
-groups and the residues that coordinate selected metal ions. Only the main
-chain that touches the centers is kept. The model is then fitted to
-``min_atoms``–``max_atoms`` (all output atoms, cap hydrogens included).
+groups, the residues that coordinate selected metal ions, and the residues and
+waters hydrogen-bonded to the selected side chains, waters and centers. Amino
+acids contribute their side chains; the main chain is kept only as peptide units
+(CA–C(=O)–N(H)–CA) on the side that touches a center or forms the hydrogen bond.
+The model is then fitted to ``min_atoms``–``max_atoms`` (all output atoms, cap
+hydrogens included).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Mapping, Sequence, Set, Tuple
+from typing import Callable, Dict, Hashable, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from Bio import PDB
@@ -56,6 +59,10 @@ CATIONIC_ATOMS: Dict[str, Set[str]] = {
 HIS_RING_N = {"ND1", "NE2"}
 C_TERMINAL_ATOMS = {"O", "OXT"}
 BACKBONE_HEAVY = {"N", "CA", "C", "O", "OXT"}
+PEPTIDE_N_SIDE = {"CA", "C", "O"}        # heavy atoms the N-side residue keeps for a peptide unit
+PEPTIDE_C_SIDE = {"N", "CA"}             # heavy atoms the C-side residue keeps
+C_TERMINAL_GROUP = {"CA", "C", "O", "OXT"}
+PEPTIDE_BOND_MAX = 1.9                   # Å, C(i)–N(i+1) of a peptide bond
 _NOT_METAL = {"NH4", "H3O+", "H3O", "HE+", "HZ+"}
 
 # Removal order when the model is too large: lowest tier first.
@@ -74,9 +81,29 @@ CHARGEABLE_RESNAMES = {"ASP", "ASH", "GLU", "GLH", "LYS", "LYN", "ARG", "ARN",
                        "HIS", "HID", "HIE", "HIP"}
 
 
+@dataclass(frozen=True)
+class PeptideUnit:
+    """
+    The peptide bond CA_i–C_i(=O)–N_i+1(H)–CA_i+1, kept as one unit: residue ``n_side``
+    keeps CA, C and O, residue ``c_side`` keeps N, H and CA. At a chain end or break one
+    side is None and the other residue keeps its terminal group instead (CA, C, O and
+    OXT, or N, its H and CA).
+    """
+
+    n_side: Optional[Hashable]
+    c_side: Optional[Hashable]
+
+
+def unit_sort_key(uid) -> Tuple:
+    """A total order over unit ids (residue full-ids and PeptideUnit)."""
+    if isinstance(uid, PeptideUnit):
+        return (1, uid.n_side or (), uid.c_side or ())
+    return (0, uid)
+
+
 @dataclass
 class Unit:
-    """A residue or water that the rules can add or remove."""
+    """A residue, water or peptide unit that the rules can add or remove."""
 
     sphere: int          # 1 = first coordination sphere, 2 = second
     polar: bool          # polar contact with its partner (see module docstring)
@@ -177,16 +204,15 @@ def classify_residues(
     include_h2o: bool,
     *,
     amino_acids: Mapping[str, int] = AMINO_ACIDS,
-) -> Tuple[Dict[Tuple, Unit], Set[Tuple], List[Tuple[Tuple, Unit]]]:
+) -> Tuple[Dict[Hashable, Unit], List[Tuple[Tuple, Unit]]]:
     """
     Apply the rules to one structure.
 
     Returns
     -------
-    units : dict full-id -> Unit
-        First- and second-sphere residues and waters chosen by the rules.
-    backbone_contact_ids : set of full-ids
-        Amino acids in ``units`` with a main-chain heavy atom within 3.5 Å of a center heavy atom.
+    units : dict unit-id -> Unit
+        Residues and waters (by full-id; an amino acid contributes its side chain) and
+        PeptideUnit main-chain pieces chosen by the rules.
     fill_candidates : list of (full-id, Unit)
         Residues and waters to add, in order, when the model is below ``min_atoms``:
         hydrogen-bond partners of the selection first, then the residues nearest to the centers.
@@ -196,12 +222,23 @@ def classify_residues(
     center_heavy = _heavy(center_atoms)
     center_np = _polar(center_atoms)
     center_xyz = np.array([a.get_coord() for a in center_heavy], dtype=float).reshape(-1, 3)
+    center_metals = [a for r in center_residues if _is_metal(r) for a in r]
 
     all_atoms = list(structure.get_atoms())
     ns = NeighborSearch(all_atoms)
 
     def is_water(res) -> bool:
         return standard_resname(res) in WATER_RES
+
+    def is_amino_acid(res) -> bool:
+        return standard_resname(res) in amino_acids
+
+    def is_main_chain(atom) -> bool:
+        return is_amino_acid(atom.get_parent()) and atom.get_name() in BACKBONE_HEAVY
+
+    def side_atoms(res) -> List[PDB.Atom.Atom]:
+        """Heavy atoms an amino acid keeps without its main chain (all of any other residue)."""
+        return [a for a in _heavy(res) if not is_main_chain(a)]
 
     def distance(res) -> float:
         return _min_distance(_heavy(res), center_xyz)
@@ -225,10 +262,79 @@ def classify_residues(
                 return True
         return False
 
-    units: Dict[Tuple, Unit] = {}
-    backbone_contact_ids: Set[Tuple] = set()
+    # Peptide-bonded neighbors (C(i)–N(i+1) within 1.9 Å, amino acids only).
+    chains: Dict[Tuple, Tuple[List[PDB.Residue.Residue], Dict[Tuple, int]]] = {}
 
-    # First sphere: heavy-atom shell (waters excluded here).
+    def neighbors(res):
+        chain = res.get_parent()
+        key = (chain.get_parent().id, chain.id)
+        if key not in chains:
+            residues = list(chain.get_residues())
+            chains[key] = (residues, {r.get_full_id(): i for i, r in enumerate(residues)})
+        residues, index = chains[key]
+        i = index[res.get_full_id()]
+        prev_res = next((r for r in reversed(residues[:i]) if is_amino_acid(r)), None)
+        next_res = next((r for r in residues[i + 1:] if is_amino_acid(r)), None)
+
+        def bonded(a, b):
+            return (a is not None and "C" in a and "N" in b
+                    and float(np.linalg.norm(a["C"].get_coord() - b["N"].get_coord())) <= PEPTIDE_BOND_MAX)
+
+        return (prev_res if bonded(prev_res, res) else None,
+                next_res if next_res is not None and bonded(res, next_res) else None)
+
+    def peptide_of(atom) -> Optional[PeptideUnit]:
+        """The peptide unit that holds main-chain atom ``atom``: N on the side of the
+        previous residue, C/O/OXT on the side of the next one, CA on the side of the nearer
+        of N and C. None between two centers."""
+        res = atom.get_parent()
+        name = atom.get_name()
+        if name == "CA":
+            dn = _min_distance([a for a in res if a.get_name() == "N"], center_xyz)
+            dc = _min_distance([a for a in res if a.get_name() == "C"], center_xyz)
+            before = dn < dc
+        else:
+            before = name == "N"
+        prev_res, next_res = neighbors(res)
+        fid = res.get_full_id()
+        if before:
+            unit = PeptideUnit(prev_res.get_full_id() if prev_res is not None else None, fid)
+        else:
+            unit = PeptideUnit(fid, next_res.get_full_id() if next_res is not None else None)
+        if all(f is None or f in center_ids for f in (unit.n_side, unit.c_side)):
+            return None
+        return unit
+
+    def peptide_atoms(unit: PeptideUnit) -> List[PDB.Atom.Atom]:
+        """Heavy atoms the unit keeps, without those of centers."""
+        out: List[PDB.Atom.Atom] = []
+        for fid, names in ((unit.n_side, PEPTIDE_N_SIDE if unit.c_side is not None else C_TERMINAL_GROUP),
+                           (unit.c_side, PEPTIDE_C_SIDE)):
+            if fid is None or fid in center_ids:
+                continue
+            out += [a for a in structure[fid[1]][fid[2]].child_dict[fid[3]] if a.get_name() in names]
+        return out
+
+    units: Dict[Hashable, Unit] = {}
+
+    def add(uid, unit: Unit) -> None:
+        """Add a unit; one already chosen keeps its class unless the new one is first sphere."""
+        seen = units.get(uid)
+        if seen is None or unit.sphere < seen.sphere:
+            units[uid] = unit
+        elif unit.sphere == seen.sphere:
+            seen.polar = seen.polar or unit.polar
+            seen.charged = seen.charged or unit.charged
+
+    def add_peptide(unit: Optional[PeptideUnit], sphere: int, polar: bool, reason: str,
+                    charged: bool = False) -> None:
+        if unit is not None:
+            add(unit, Unit(sphere=sphere, polar=polar, distance=_min_distance(peptide_atoms(unit), center_xyz),
+                           reason=reason, charged=charged))
+
+    # First sphere: heavy-atom shell (waters excluded here). Amino acids enter with their
+    # side chain; a main-chain contact keeps the peptide unit on that side (below).
+    touching: List[PDB.Atom.Atom] = []
     for atom in _within(ns, center_heavy, SHELL_CUTOFF):
         if _element(atom) == "H":
             continue
@@ -236,11 +342,11 @@ def classify_residues(
         fid = res.get_full_id()
         if fid in center_ids or is_water(res):
             continue
-        if fid not in units:
+        if is_main_chain(atom):
+            touching.append(atom)
+        if fid not in units and side_atoms(res):
             units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell",
                               charged=_is_chargeable(res, amino_acids))
-        if standard_resname(res) in amino_acids and atom.get_name() in BACKBONE_HEAVY:
-            backbone_contact_ids.add(fid)
 
     # First sphere: waters whose O is within 3.2 Å of a center N/O.
     if include_h2o:
@@ -250,13 +356,13 @@ def classify_residues(
             if is_water(res) and _element(atom) == "O" and fid not in center_ids:
                 units[fid] = Unit(sphere=1, polar=True, distance=distance(res), reason="water")
 
-    center_metals = [a for r in center_residues if _is_metal(r) for a in r]
     for fid, unit in units.items():
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         if _is_metal(res) or is_water(res) or contacts(res, center_np, center_heavy, center_metals):
             unit.polar = True
 
-    # Second sphere: salt-bridge partners of selected charged residues.
+    # Second sphere: salt-bridge partners of selected charged groups. A partner whose
+    # charged group is a C-terminal carboxylate enters as its C-terminal group.
     for fid in list(units):
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         for sign, charged in _charged_groups(res):
@@ -265,14 +371,20 @@ def classify_residues(
                 ofid = other.get_full_id()
                 if ofid in center_ids or ofid in units:
                     continue
-                if any(osign == -sign and any(atom is a for a in ocharged)
-                       for osign, ocharged in _charged_groups(other)):
-                    units[ofid] = Unit(sphere=2, polar=True, distance=distance(other),
-                                       reason="salt bridge", charged=True)
+                for osign, ocharged in _charged_groups(other):
+                    if osign != -sign or not any(atom is a for a in ocharged):
+                        continue
+                    if is_main_chain(atom):
+                        add_peptide(peptide_of(atom), 2, True, "salt bridge", charged=True)
+                    else:
+                        units[ofid] = Unit(sphere=2, polar=True, distance=distance(other),
+                                           reason="salt bridge", charged=True)
+                    break
 
-    # Second sphere: residues and waters that coordinate a selected metal ion.
+    # Second sphere: residues and waters that coordinate a selected metal ion; a
+    # main-chain O keeps its peptide unit.
     metals = list(center_metals)
-    for fid in list(units):
+    for fid in [u for u in units if not isinstance(u, PeptideUnit)]:
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         if _is_metal(res):
             metals.extend(res)
@@ -283,31 +395,60 @@ def classify_residues(
         fid = res.get_full_id()
         if fid in center_ids or (is_water(res) and not include_h2o):
             continue
-        if fid in units:
+        if is_main_chain(atom):
+            add_peptide(peptide_of(atom), 2, True, "metal coordination")
+        elif fid in units:
             units[fid].polar = True
         else:
             units[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="metal coordination",
                               charged=_is_chargeable(res, amino_acids))
 
-    def kept_main_chain(res, atom, main_chain_kept: bool) -> bool:
-        """False for a main-chain atom that the model drops."""
-        return (main_chain_kept or standard_resname(res) not in amino_acids
-                or atom.get_name() not in BACKBONE_HEAVY)
+    # First sphere: peptide units of the main chain that touches the centers.
+    center_np_ns = NeighborSearch(list(center_np)) if center_np else None
+    center_metal_ns = NeighborSearch(list(center_metals)) if center_metals else None
+    for atom in touching:
+        unit = peptide_of(atom)
+        if unit is None:
+            continue
+        nos = _polar(peptide_atoms(unit), ("N", "O", "S"))
+        polar = bool((center_np_ns and _within(center_np_ns, nos, HBOND_CUTOFF))
+                     or (center_metal_ns and _within(center_metal_ns, nos, METAL_COORD_CUTOFF)))
+        add_peptide(unit, 1, polar, "main chain")
 
-    # Candidates for --min-atoms: hydrogen-bond partners first, then the nearest residues.
-    # Only atoms that stay in the model count: side-chain N/O, waters, and the main
-    # chain of residues whose main chain touches the centers.
+    # Second sphere: hydrogen-bond partners (N/O/S within 3.2 Å) of the N/O of the centers
+    # and of the side chains and waters chosen so far. A partner's main-chain N or O keeps
+    # its peptide unit; any other partner atom brings its residue or water.
+    sources = list(center_np)
+    for fid in [u for u in units if not isinstance(u, PeptideUnit)]:
+        sources += _polar(side_atoms(structure[fid[1]][fid[2]].child_dict[fid[3]]))
+    for src in sources:
+        src_res = src.get_parent()
+        for atom in ns.search(src.get_coord(), HBOND_CUTOFF):
+            if _element(atom) not in ("N", "O", "S"):
+                continue
+            res = atom.get_parent()
+            fid = res.get_full_id()
+            if res is src_res or fid in center_ids or (is_water(res) and not include_h2o):
+                continue
+            if is_main_chain(atom):
+                add_peptide(peptide_of(atom), 2, True, "hydrogen bond")
+            elif fid not in units:
+                units[fid] = Unit(sphere=2, polar=True, distance=distance(res), reason="hydrogen bond",
+                                  charged=_is_chargeable(res, amino_acids))
+
+    # Candidates for --min-atoms: hydrogen-bond partners of the kept N/O first (side chains
+    # and waters), then the residues nearest to the centers.
     selected_np = list(center_np)
-    for fid in units:
-        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
-        selected_np.extend(a for a in _polar(res) if kept_main_chain(res, a, fid in backbone_contact_ids))
+    for uid in units:
+        if isinstance(uid, PeptideUnit):
+            selected_np += _polar(peptide_atoms(uid))
+        else:
+            selected_np += _polar(side_atoms(structure[uid[1]][uid[2]].child_dict[uid[3]]))
     hbond: Dict[Tuple, Unit] = {}
     for atom in _within(ns, selected_np, HBOND_CUTOFF):
-        if _element(atom) not in ("N", "O"):
+        if _element(atom) not in ("N", "O") or is_main_chain(atom):
             continue
         res = atom.get_parent()
-        if not kept_main_chain(res, atom, False):
-            continue
         fid = res.get_full_id()
         if fid in center_ids or fid in units or fid in hbond:
             continue
@@ -321,12 +462,12 @@ def classify_residues(
             continue
         if fid[1] != center_residues[0].get_full_id()[1]:
             continue
-        if not any(kept_main_chain(res, a, False) for a in _heavy(res)):
+        if not side_atoms(res):
             continue  # GLY: nothing left once the main chain is dropped
         nearest[fid] = Unit(sphere=2, polar=False, distance=distance(res), reason="nearest")
     fill = sorted(hbond.items(), key=lambda kv: (kv[1].distance, kv[0]))
     fill += sorted(nearest.items(), key=lambda kv: (kv[1].distance, kv[0]))
-    return units, backbone_contact_ids, fill
+    return units, fill
 
 
 def fit_atom_range(
@@ -356,7 +497,7 @@ def fit_atom_range(
     added: List[Tuple[Tuple, Unit]] = []
 
     if n_atoms > max_atoms:
-        order = sorted(units.items(), key=lambda kv: (kv[1].removal_key, kv[0]))
+        order = sorted(units.items(), key=lambda kv: (kv[1].removal_key, unit_sort_key(kv[0])))
         for fid, unit in order:
             current.discard(fid)
             removed.append((fid, unit))
