@@ -242,3 +242,81 @@ def test_chargeable_residues_are_classified_by_type(tmp_path):
     by_name = {structure[f[1]][f[2]].child_dict[f[3]].get_resname(): u for f, u in units.items()}
     assert by_name["GLU"].tier == 5   # first sphere, chargeable
     assert by_name["LYS"].tier == 3   # second sphere (salt bridge), chargeable
+
+
+# A center carbon 3.0 Å from the PRO 4 CG and more than 5 Å from every other heavy atom.
+PRO_SITE = (12.239, 11.973, -2.789)
+
+
+def test_proline_n_side_neighbor_keeps_only_the_peptide_bond(tmp_path):
+    source = _write(tmp_path / "in.pdb", [("C1", PRO_SITE)])
+    output = tmp_path / "model.pdb"
+    result = extract_api([str(source)], "LIG", [str(output)])
+
+    residues = _residues(output)
+    assert set(residues) == {("ASP", 3), ("PRO", 4)}
+    assert {a for a in residues[("ASP", 3)] if not a.startswith("H")} == {"CA", "C", "O"}
+    assert result["charge_summary"]["total_charge"] == 0  # ASP 3 has no side chain
+
+
+def test_altloc_input_keeps_residue_numbers_in_the_output_pdb(tmp_path):
+    plain = _write(tmp_path / "plain.pdb", [("C1", GLU_SITE)])
+    lines = []
+    for line in plain.read_text(encoding="utf-8").splitlines(keepends=True):
+        if line.startswith("ATOM"):
+            resseq = int(line[22:26])
+            number, icode = (113, "A") if resseq == 14 else (100 + resseq, " ")
+            line = f"{line[:22]}{number:>4}{icode}{line[27:]}"
+            if line[17:20] == "GLU" and line[12:16].strip() == "OE1":
+                x = float(line[30:38])
+                lines.append(f"{line[:16]}A{line[17:54]}{0.6:>6.2f}{line[60:]}")
+                line = f"{line[:16]}B{line[17:30]}{x + 0.2:>8.3f}{line[38:54]}{0.4:>6.2f}{line[60:]}"
+        lines.append(line)
+    lines = [f"{l[:6]}{i:>5}{l[11:]}" if l.startswith(("ATOM", "HETATM")) else l
+             for i, l in enumerate(lines, start=1)]
+    source = tmp_path / "altloc.pdb"
+    source.write_text("".join(lines), encoding="utf-8")
+    output = tmp_path / "model.pdb"
+    extract_api([str(source)], "LIG", [str(output)])
+
+    ids = {(line[17:20].strip(), line[21], line[22:27].strip())
+           for line in output.read_text(encoding="utf-8").splitlines()
+           if line.startswith(("ATOM", "HETATM")) and line[17:20] != "LKH"}
+    assert ids == {("GLU", "A", "112"), ("LYS", "A", "113A"), ("LIG", "A", "200")}
+
+
+def _one_residue(tmp_path, resname, names):
+    from Bio import PDB
+
+    path = tmp_path / f"{resname}.pdb"
+    path.write_text("".join(
+        _atom_line("ATOM", i, name, resname, 1, (1.5 * i, 0.0, 0.0), name[0])
+        for i, name in enumerate(names, start=1)
+    ) + "END\n", encoding="utf-8")
+    return next(PDB.PDBParser(QUIET=True).get_structure("s", str(path)).get_residues())
+
+
+HIS_HEAVY = ["N", "CA", "C", "O", "CB", "CG", "ND1", "CD2", "CE1", "NE2"]
+
+
+@pytest.mark.parametrize(
+    ("resname", "names", "expected"),
+    [
+        ("HIS", HIS_HEAVY, [(1, {"ND1", "NE2"})]),                        # no H: read as a cation
+        ("HIS", HIS_HEAVY + ["H", "HD1", "HE1", "HD2"], []),               # HD1 only: neutral
+        ("HIS", HIS_HEAVY + ["H", "HE2", "HE1", "HD2"], []),               # HE2 only: neutral
+        ("HIS", HIS_HEAVY + ["H", "HD1", "HE2", "HE1", "HD2"], [(1, {"ND1", "NE2"})]),
+        ("HIP", HIS_HEAVY, [(1, {"ND1", "NE2"})]),
+        ("HID", HIS_HEAVY, []),
+        ("ALA", ["N", "CA", "C", "O", "CB", "OXT"], [(-1, {"O", "OXT"})]),
+        ("LYS", ["N", "CA", "C", "O", "CB", "CG", "CD", "CE", "NZ", "OXT"],
+         [(1, {"NZ"}), (-1, {"O", "OXT"})]),
+        ("CSD", ["N", "CA", "C", "O", "CB", "SG", "OD1", "OD2"], [(-1, {"OD1", "OD2"})]),
+        ("ALA", ["N", "CA", "C", "O", "CB"], []),
+    ],
+)
+def test_charged_groups_for_salt_bridges(tmp_path, resname, names, expected):
+    from pdb2pocket.selection import _charged_groups
+
+    groups = _charged_groups(_one_residue(tmp_path, resname, names))
+    assert [(sign, {a.get_name() for a in atoms}) for sign, atoms in groups] == expected

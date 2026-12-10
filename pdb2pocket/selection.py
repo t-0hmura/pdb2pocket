@@ -4,7 +4,7 @@ Rule-based residue selection with an atom-count range (``--selection rule``).
 The first coordination sphere is every residue with a heavy atom within 3.5 Å
 of a center heavy atom plus every water whose O is within 3.2 Å of a center
 N/O; the second sphere adds salt-bridge partners of the selected charged
-residues and the residues that coordinate selected metal ions. Only the main
+groups and the residues that coordinate selected metal ions. Only the main
 chain that touches the centers is kept. The model is then fitted to
 ``min_atoms``–``max_atoms`` (all output atoms, cap hydrogens included).
 """
@@ -27,18 +27,34 @@ HBOND_CUTOFF = 3.2          # Å, N/O/S to N/O
 SALT_BRIDGE_CUTOFF = 4.0    # Å, charged N/O to charged N/O of opposite sign
 METAL_COORD_CUTOFF = 2.8    # Å, N/O/S to a metal ion
 
+# Charged groups for salt bridges: amino acids with a nonzero charge in the residue
+# table whose charged atoms carry standard names (wwPDB CCD / Amber).
+_PHOSPHATE = {"O1P", "O2P", "O3P"}
 ANIONIC_ATOMS: Dict[str, Set[str]] = {
     "ASP": {"OD1", "OD2"},
     "GLU": {"OE1", "OE2"},
+    "DAS": {"OD1", "OD2"},
+    "DGL": {"OE1", "OE2"},
+    "CYM": {"SG"},
+    "TYM": {"OH"},
+    "SEP": _PHOSPHATE,
+    "TPO": _PHOSPHATE,
+    "PTR": _PHOSPHATE,
+    "CSD": {"OD1", "OD2"},
+    "OCS": {"OD1", "OD2", "OD3"},
+    "KCX": {"OQ1", "OQ2"},
+    "CGU": {"OE11", "OE12", "OE21", "OE22"},
 }
 CATIONIC_ATOMS: Dict[str, Set[str]] = {
     "LYS": {"NZ"},
     "ARG": {"NE", "NH1", "NH2"},
-    "HIS": {"ND1", "NE2"},
-    "HID": {"ND1", "NE2"},
-    "HIE": {"ND1", "NE2"},
     "HIP": {"ND1", "NE2"},
+    "MLY": {"NZ"},
+    "DLY": {"NZ"},
+    "DAR": {"NE", "NH1", "NH2"},
 }
+HIS_RING_N = {"ND1", "NE2"}
+C_TERMINAL_ATOMS = {"O", "OXT"}
 BACKBONE_HEAVY = {"N", "CA", "C", "O", "OXT"}
 _NOT_METAL = {"NH4", "H3O+", "H3O", "HE+", "HZ+"}
 
@@ -96,14 +112,33 @@ def _polar(atoms: Iterable[PDB.Atom.Atom], elements: Sequence[str] = ("N", "O"))
     return [a for a in atoms if _element(a) in elements]
 
 
-def _charged_atoms(res: PDB.Residue.Residue) -> Tuple[int, List[PDB.Atom.Atom]]:
-    """Return (sign, atoms) of the charged group of ASP/GLU/LYS/ARG/HIS, or (0, [])."""
+def _his_is_cationic(res: PDB.Residue.Residue) -> bool:
+    """HIS is a cation when both ring N carry an H (HD1 and HE2). A HIS without any
+    hydrogen atom counts as a cation, as protonation cannot be read from it."""
+    names = {a.get_name() for a in res if _element(a) == "H"}
+    if not names:
+        return True
+    return {"HD1", "HE2"} <= names
+
+
+def _charged_groups(res: PDB.Residue.Residue) -> List[Tuple[int, List[PDB.Atom.Atom]]]:
+    """Return the charged groups of a residue as (sign, atoms).
+
+    Side chains of the residues in ANIONIC_ATOMS / CATIONIC_ATOMS, HIP and a HIS with
+    H on both ring N (or with no H atoms at all), and the C-terminal carboxylate
+    (O and OXT of a residue that has OXT). HID, HIE and a HIS with one ring H are neutral.
+    """
     name = standard_resname(res)
+    groups: List[Tuple[int, List[PDB.Atom.Atom]]] = []
     if name in ANIONIC_ATOMS:
-        return -1, [a for a in res if a.get_name() in ANIONIC_ATOMS[name]]
-    if name in CATIONIC_ATOMS:
-        return 1, [a for a in res if a.get_name() in CATIONIC_ATOMS[name]]
-    return 0, []
+        groups.append((-1, [a for a in res if a.get_name() in ANIONIC_ATOMS[name]]))
+    elif name in CATIONIC_ATOMS:
+        groups.append((1, [a for a in res if a.get_name() in CATIONIC_ATOMS[name]]))
+    elif name == "HIS" and _his_is_cationic(res):
+        groups.append((1, [a for a in res if a.get_name() in HIS_RING_N]))
+    if any(a.get_name() == "OXT" for a in res):
+        groups.append((-1, [a for a in res if a.get_name() in C_TERMINAL_ATOMS]))
+    return [(sign, atoms) for sign, atoms in groups if atoms]
 
 
 def _is_chargeable(res: PDB.Residue.Residue, amino_acids: Mapping[str, int]) -> bool:
@@ -179,10 +214,11 @@ def classify_residues(
         if partner_np:
             if _within(NeighborSearch(list(partner_np)), nos, HBOND_CUTOFF):
                 return True
-        sign, charged = _charged_atoms(res)
-        if sign and partner_heavy:
-            if _within(NeighborSearch(list(partner_heavy)), charged, SALT_BRIDGE_CUTOFF):
-                return True
+        if partner_heavy:
+            ns_p = NeighborSearch(list(partner_heavy))
+            for _sign, charged in _charged_groups(res):
+                if _within(ns_p, charged, SALT_BRIDGE_CUTOFF):
+                    return True
         if partner_metals:
             ns_m = NeighborSearch(list(partner_metals))
             if _within(ns_m, nos, METAL_COORD_CUTOFF):
@@ -223,18 +259,16 @@ def classify_residues(
     # Second sphere: salt-bridge partners of selected charged residues.
     for fid in list(units):
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
-        sign, charged = _charged_atoms(res)
-        if not sign:
-            continue
-        for atom in _within(ns, charged, SALT_BRIDGE_CUTOFF):
-            other = atom.get_parent()
-            ofid = other.get_full_id()
-            if ofid in center_ids or ofid in units:
-                continue
-            osign, ocharged = _charged_atoms(other)
-            if osign == -sign and any(atom is a for a in ocharged):
-                units[ofid] = Unit(sphere=2, polar=True, distance=distance(other), reason="salt bridge",
-                                   charged=True)
+        for sign, charged in _charged_groups(res):
+            for atom in _within(ns, charged, SALT_BRIDGE_CUTOFF):
+                other = atom.get_parent()
+                ofid = other.get_full_id()
+                if ofid in center_ids or ofid in units:
+                    continue
+                if any(osign == -sign and any(atom is a for a in ocharged)
+                       for osign, ocharged in _charged_groups(other)):
+                    units[ofid] = Unit(sphere=2, polar=True, distance=distance(other),
+                                       reason="salt bridge", charged=True)
 
     # Second sphere: residues and waters that coordinate a selected metal ion.
     metals = list(center_metals)

@@ -1107,7 +1107,14 @@ def _rule_build(structure,
     )
     keep_ncap_ids |= kn
     keep_ccap_ids |= kc
+    before_pro = set(selected_ids)
     augment_proline_prev_neighbor(structure, selected_ids, report=report, amino_acids=amino_acids)
+    # A residue added only for the peptide bond into a PRO/HYP ring N keeps CA, C and O,
+    # like the N-side neighbor of a main-chain contact (no side chain, neutral).
+    for fid in selected_ids - before_pro:
+        if standard_resname(structure[fid[1]][fid[2]].child_dict[fid[3]]) not in {"PRO", "HYP"}:
+            partial_ids.add(fid)
+            keep_names.setdefault(fid, set()).update(RULE_NSIDE_KEEP)
     keep_ncap_ids |= _proline_terminal_ncaps(structure, selected_ids, amino_acids=amino_acids)
     skip_map = mark_atoms_to_skip(
         structure, selected_ids, center_ids, True, keep_ncap_ids, keep_ccap_ids,

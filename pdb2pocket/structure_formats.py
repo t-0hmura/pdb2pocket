@@ -636,8 +636,42 @@ def _internal_atom_serial(atom_index: int) -> int:
     return atom_index % 99_999 + 1
 
 
-def write_internal_pdb(records: Sequence[AtomSiteRecord], path: Path | str) -> None:
-    """Write records using safe one-character chains and four-digit residue IDs."""
+def _original_residue_map(
+    residue_order: Sequence[tuple[str, str, str, str]],
+) -> Optional[dict[tuple[str, str, str, str], tuple[str, int, str]]]:
+    """Map residues to their own chain, number and insertion code when these fit the
+    PDB columns and stay unique; otherwise return None."""
+
+    residue_map: dict[tuple[str, str, str, str], tuple[str, int, str]] = {}
+    seen: set[tuple[str, int, str]] = set()
+    for key in residue_order:
+        chain, resseq, icode, _segid = key
+        try:
+            number = int(resseq)
+        except ValueError:
+            return None
+        if len(chain) > 1 or len(icode) > 1 or not -999 <= number <= 9999:
+            return None
+        ident = (chain, number, icode)
+        if ident in seen:
+            return None
+        seen.add(ident)
+        residue_map[key] = ident
+    return residue_map
+
+
+def write_internal_pdb(
+    records: Sequence[AtomSiteRecord],
+    path: Path | str,
+    *,
+    keep_residue_ids: bool = False,
+) -> None:
+    """Write records using safe one-character chains and four-digit residue IDs.
+
+    With ``keep_residue_ids``, residues keep their own chain, number and insertion
+    code when all of them fit the PDB columns and stay unique, so that output PDB
+    files keep the input numbering; otherwise residues are renumbered.
+    """
 
     path = Path(path)
     residue_order = list(dict.fromkeys(record.residue_key for record in records))
@@ -646,9 +680,12 @@ def write_internal_pdb(records: Sequence[AtomSiteRecord], path: Path | str) -> N
             f"Structure has {len(residue_order)} residues; internal PDB bridge supports "
             f"at most {_MAX_RESIDUES:,}."
         )
-    residue_map: dict[tuple[str, str, str, str], tuple[str, int]] = {}
-    for index, key in enumerate(residue_order):
-        residue_map[key] = (_CHAIN_IDS[index // 9999], index % 9999 + 1)
+    residue_map = _original_residue_map(residue_order) if keep_residue_ids else None
+    if residue_map is None:
+        residue_map = {
+            key: (_CHAIN_IDS[index // 9999], index % 9999 + 1, "")
+            for index, key in enumerate(residue_order)
+        }
 
     internal_atom_names = _internal_atom_names(records)
     lines: list[str] = []
@@ -656,7 +693,7 @@ def write_internal_pdb(records: Sequence[AtomSiteRecord], path: Path | str) -> N
     for index, (record, internal_atom_name) in enumerate(
         zip(records, internal_atom_names)
     ):
-        chain, resseq = residue_map[record.residue_key]
+        chain, resseq, icode = residue_map[record.residue_key]
         if previous_chain is not None and chain != previous_chain:
             lines.append("TER\n")
         previous_chain = chain
@@ -670,7 +707,7 @@ def write_internal_pdb(records: Sequence[AtomSiteRecord], path: Path | str) -> N
                 "Translate the structure closer to the origin before running pdb2pocket."
             )
         lines.append(
-            f"{record_name}{serial:5d} {atom_field}{' ':1}{resname:>3} {chain:1}{resseq:4d}{' ':1}   "
+            f"{record_name}{serial:5d} {atom_field}{' ':1}{resname:>3} {chain:1}{resseq:4d}{icode:1}   "
             f"{record.x:8.3f}{record.y:8.3f}{record.z:8.3f}"
             f"{record.occupancy:6.2f}{record.bfactor:6.2f}          "
             f"{record.element:>2s}{_formal_charge_to_pdb(record.formal_charge)}\n"
@@ -711,7 +748,8 @@ def normalize_structure_to_pdb(
     tmp_dir = Path(tempfile.mkdtemp(prefix="p2r_structure_"))
     internal = tmp_dir / f"{source.stem}.pdb"
     try:
-        write_internal_pdb(records, internal)
+        # PDB input keeps its residue numbers in the output PDB when they fit.
+        write_internal_pdb(records, internal, keep_residue_ids=source_format == "pdb")
     except BaseException:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
