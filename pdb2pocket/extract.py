@@ -127,9 +127,9 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     "-c", "--center", "substrate_pdb",
     type=str, required=True,
     help=(
-        "Centers (normally substrate + catalytic residues): a PDB/mmCIF path, a comma/space-separated residue-ID list "
-        "like '123,124' or 'A:123,B:456' (insertion codes supported), "
-        "a residue-name list like 'GPP,SAM', or a chain-qualified name like "
+        "Centers (normally substrate + catalytic residues): a PDB/mmCIF path, or a comma/space-separated "
+        "list that may mix residue IDs like '123' or 'A:456A' (without an insertion code, the residue "
+        "without one), residue names like 'GPP,SAM', and chain-qualified names like "
         "'A:SAM' (all matches in chain A) / 'A:SAM:123' (one residue). "
         "Each match starts the selection."
     ),
@@ -417,8 +417,7 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
     if missing_elem:
         raise ValueError(
             f"Element symbols are missing in '{path}'. "
-            f"For PDB input, run `pdb2reaction add-elem-info -i {path}` before extract; "
-            "mmCIF must provide _atom_site.type_symbol."
+            "Write them in PDB columns 77-78, or provide _atom_site.type_symbol in mmCIF."
         )
     return structure
 
@@ -479,10 +478,8 @@ def _parse_res_tokens(spec: str) -> List[Tuple[str | None, int, str | None]]:
     """
     Parse a residue specification string into (chain, resseq, icode) tuples.
     """
-    # NOTE: ValueError here is intentional — it doubles as a flow-control
-    # signal upstream (`resolve_substrate_residues` calls this parser first
-    # to decide whether the input is an ID spec or a resname list).
-    # Promoting to click.BadParameter would break the ID-vs-name dispatch.
+    # NOTE: ValueError here is intentional — callers use it to tell an ID
+    # spec from a residue-name list.
     if not spec or not spec.strip():
         raise ValueError("Empty -c/--center specification.")
     tokens = [t.strip() for t in re.split(r"[,\s]+", spec) if t.strip()]
@@ -500,6 +497,50 @@ def _parse_res_tokens(spec: str) -> List[Tuple[str | None, int, str | None]]:
     return parsed
 
 
+def _match_residues(complex_struct, chain_req, resseq_req, icode_req, resname_req=None):
+    """Return (matches, coded) for a chain (any when None), residue number (any when None)
+    and residue name (any when None).
+
+    Without an insertion code only residues without one match; the residues with that
+    number and an insertion code are returned as ``coded``.
+    """
+    matches: List[PDB.Residue.Residue] = []
+    coded: List[PDB.Residue.Residue] = []
+    for res in complex_struct.get_residues():
+        auth_chain, auth_resseq, auth_icode, auth_resname = residue_auth_identity(res)
+        if chain_req is not None and auth_chain != chain_req:
+            continue
+        if resname_req is not None and auth_resname.upper() != resname_req:
+            continue
+        if resseq_req is None:
+            matches.append(res)
+            continue
+        try:
+            numeric_resseq = int(auth_resseq)
+        except ValueError:
+            continue
+        if numeric_resseq != resseq_req:
+            continue
+        if icode_req is None and auth_icode:
+            coded.append(res)
+        elif icode_req is None or auth_icode == icode_req:
+            matches.append(res)
+    return matches, coded
+
+
+def _require_matches(label: str, matches, coded) -> None:
+    if matches:
+        return
+    if coded:
+        chain, resseq, icode, _ = residue_auth_identity(coded[0])
+        raise ValueError(
+            f"Residue '{label}' matches no residue without an insertion code, only "
+            f"{', '.join(_fmt_res_id(r) for r in coded[:5])}. Add the insertion code, "
+            f"for example '{chain}:{resseq}{icode}'."
+        )
+    raise ValueError(f"Residue '{label}' not found in complex.")
+
+
 def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Residue]:
     """
     Resolve a comma/space-separated residue list into residues within the complex.
@@ -507,7 +548,7 @@ def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Resi
     Matching rules
     --------------
     * Chain may be omitted (matches all chains).
-    * Insertion code may be omitted (matches any insertion code for that resseq).
+    * Without an insertion code, only the residue without one matches.
 
     Returns
     -------
@@ -518,30 +559,14 @@ def find_substrate_by_idspec(complex_struct, spec: str) -> List[PDB.Residue.Resi
     seen: Set[Tuple] = set()
 
     for chain_req, resseq_req, icode_req in targets:
-        matches: List[PDB.Residue.Residue] = []
-        for model in complex_struct:
-            for chain in model:
-                for res in chain.get_residues():
-                    auth_chain, auth_resseq, auth_icode, _ = residue_auth_identity(res)
-                    if chain_req is not None and auth_chain != chain_req:
-                        continue
-                    try:
-                        numeric_resseq = int(auth_resseq)
-                    except ValueError:
-                        continue
-                    if numeric_resseq != resseq_req:
-                        continue
-                    if icode_req is not None and auth_icode != icode_req:
-                        continue
-                    fid = res.get_full_id()
-                    if fid not in seen:
-                        seen.add(fid)
-                        matches.append(res)
-        if not matches:
-            chain_txt = f"{chain_req}:" if chain_req is not None else ""
-            icode_txt = icode_req or ""
-            raise ValueError(f"Residue '{chain_txt}{resseq_req}{icode_txt}' not found in complex.")
-        found.extend(matches)
+        matches, coded = _match_residues(complex_struct, chain_req, resseq_req, icode_req)
+        chain_txt = f"{chain_req}:" if chain_req is not None else ""
+        _require_matches(f"{chain_txt}{resseq_req}{icode_req or ''}", matches, coded)
+        for res in matches:
+            fid = res.get_full_id()
+            if fid not in seen:
+                seen.add(fid)
+                found.append(res)
 
     return found
 
@@ -588,31 +613,20 @@ def find_substrate_by_chain_resname(
     found: List[PDB.Residue.Residue] = []
     seen: Set[Tuple] = set()
     for chain_req, resname_req, resseq_req, icode_req in selectors:
-        matches: List[PDB.Residue.Residue] = []
-        for residue in complex_struct.get_residues():
-            chain, resseq, icode, resname = residue_auth_identity(residue)
-            if chain != chain_req or resname.upper() != resname_req:
-                continue
-            if resseq_req is not None:
-                try:
-                    if int(resseq) != resseq_req:
-                        continue
-                except ValueError:
-                    continue
-            if icode_req is not None and icode != icode_req:
-                continue
-            matches.append(residue)
-        if not matches:
-            suffix = f":{resseq_req}{icode_req or ''}" if resseq_req is not None else ""
+        matches, coded = _match_residues(complex_struct, chain_req, resseq_req, icode_req, resname_req)
+        suffix = f":{resseq_req}{icode_req or ''}" if resseq_req is not None else ""
+        if not matches and not coded:
             raise ValueError(
                 f"Residue selector '{chain_req}:{resname_req}{suffix}' not found in complex."
             )
+        _require_matches(f"{chain_req}:{resname_req}{suffix}", matches, coded)
         if len(matches) > 1:
             sample = ", ".join(_fmt_res_id(residue) for residue in matches[:5])
             _echo_warning(
-                "[extract] Selector '%s:%s' matched %d residues. Using all: %s",
+                "[extract] Selector '%s:%s%s' matched %d residues. Using all: %s",
                 chain_req,
                 resname_req,
+                suffix,
                 len(matches),
                 sample,
             )
@@ -667,19 +681,53 @@ def resolve_substrate_residues(complex_struct, center_spec: str) -> List[PDB.Res
     if Path(center_spec).suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
         substrate_struct = load_structure(center_spec, "substrate")
         return find_substrate_residues(complex_struct, substrate_struct)
-    # If it parses as ID-spec, treat as IDs (and propagate any not-found errors).
-    try:
-        _parse_res_tokens(center_spec)
-    except ValueError:
-        pass
-    else:
-        return find_substrate_by_idspec(complex_struct, center_spec)
-    try:
-        _parse_chain_resname_tokens(center_spec)
-    except ValueError:
-        # Otherwise, interpret as an unqualified residue-name list (e.g., GPP,SAM).
-        return find_substrate_by_resname(complex_struct, center_spec)
-    return find_substrate_by_chain_resname(complex_struct, center_spec)
+    tokens = [t.strip() for t in re.split(r"[,\s]+", center_spec or "") if t.strip()]
+    if not tokens:
+        raise click.BadParameter(
+            f"{center_spec!r} names no residue.", param_hint="-c / --center or --selected-resn"
+        )
+    found: List[PDB.Residue.Residue] = []
+    seen: Set[Tuple] = set()
+    for token in tokens:
+        for residue in _resolve_selector_token(complex_struct, token):
+            fid = residue.get_full_id()
+            if fid not in seen:
+                seen.add(fid)
+                found.append(residue)
+    return found
+
+
+def _resolve_selector_token(complex_struct, token: str) -> List[PDB.Residue.Residue]:
+    """Resolve one selector: a residue ID, CHAIN:NAME[:NUMBER] or a residue name.
+
+    A token that reads both as a residue number and as a residue name (12A, A:100)
+    uses the reading that matches, and stops when both match.
+    """
+    as_id = _RES_TOKEN_RE.match(token) is not None
+    as_chain_name = _CHAIN_RESNAME_TOKEN_RE.match(token) is not None
+    id_hits: List[PDB.Residue.Residue] = []
+    name_hits: List[PDB.Residue.Residue] = []
+    if as_id:
+        chain, resseq, icode = _parse_res_tokens(token)[0]
+        id_hits = sum(_match_residues(complex_struct, chain, resseq, icode), [])
+    if as_chain_name:
+        chain, resname, resseq, icode = _parse_chain_resname_tokens(token)[0]
+        name_hits = sum(_match_residues(complex_struct, chain, resseq, icode, resname), [])
+    elif ":" not in token:
+        name_hits = [r for r in complex_struct.get_residues()
+                     if residue_auth_identity(r)[3].upper() == token.upper()]
+    if id_hits and name_hits:
+        chain, resseq, icode, resname = residue_auth_identity(name_hits[0])
+        raise ValueError(
+            f"Selector '{token}' matches residue number {', '.join(_fmt_res_id(r) for r in id_hits[:5])} "
+            f"and residue name {', '.join(_fmt_res_id(r) for r in name_hits[:5])}. Use the "
+            f"chain:name:number form, for example '{chain}:{resname}:{resseq}{icode}'."
+        )
+    if id_hits or (as_id and not name_hits):
+        return find_substrate_by_idspec(complex_struct, token)
+    if as_chain_name:
+        return find_substrate_by_chain_resname(complex_struct, token)
+    return find_substrate_by_resname(complex_struct, token)
 
 
 #   Polypeptide adjacency (C–N) helper
@@ -1701,18 +1749,7 @@ def _substrate_residues_for_structs(structs: List[PDB.Structure.Structure],
             out.append([residues_by_key[key] for key in selected_keys])
         return out
     else:
-        # Distinguish ID-spec vs resname list by attempting to parse as IDs first.
-        try:
-            _parse_res_tokens(center_spec)
-        except ValueError:
-            pass
-        else:
-            return [find_substrate_by_idspec(st, center_spec) for st in structs]
-        try:
-            _parse_chain_resname_tokens(center_spec)
-        except ValueError:
-            return [find_substrate_by_resname(st, center_spec) for st in structs]
-        return [find_substrate_by_chain_resname(st, center_spec) for st in structs]
+        return [resolve_substrate_residues(st, center_spec) for st in structs]
 
 def _disulfide_partner_keys(structure, candidate_keys: Set[ResidueKey],
                             cutoff: float = DISULFIDE_CUTOFF) -> Set[ResidueKey]:
@@ -1771,6 +1808,30 @@ def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
         # silently -> positionally-mispaired R/P endpoints -> nonphysical coord.
         if sig0 != sigi:
             raise ValueError(f"[multi] Atom order mismatch between input #1 and input #{i+1}.")
+
+
+def _restore_four_char_resnames(structure, selected_ids: Iterable[Tuple], pdb_text: str) -> str:
+    """Write 4-character terminal names (NPRO, CGLU, NTER) in PDB columns 18-21, as the
+    input had them; Bio.PDB writes only columns 18-20."""
+    names: Dict[Tuple, str] = {}
+    for fid in selected_ids:
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        name = residue_auth_identity(res)[3]
+        if name in N_TERMINAL_RESNAMES | C_TERMINAL_RESNAMES:
+            names[(fid[2], res.id[1], res.id[2])] = name
+    if not names:
+        return pdb_text
+    lines = pdb_text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if not line.startswith(("ATOM  ", "HETATM", "ANISOU", "TER")) or len(line) < 27:
+            continue
+        try:
+            name = names.get((line[21], int(line[22:26]), line[26]))
+        except ValueError:
+            continue
+        if name is not None and line[17:20] == name[:3]:
+            lines[i] = line[:17] + name + line[21:]
+    return "".join(lines)
 
 
 def _strip_trailing_END(text: str) -> str:
@@ -2184,7 +2245,7 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
         io.set_structure(st)
         buf = _io.StringIO()
         io.save(buf, AS_Select(sel_fids, skip_map), preserve_atom_numbering=True)
-        main_text = _strip_trailing_END(buf.getvalue())
+        main_text = _strip_trailing_END(_restore_four_char_resnames(st, sel_fids, buf.getvalue()))
 
         # Atom-count diagnostics
         raw_atoms = sum(len(st[f[1]][f[2]].child_dict[f[3]]) for f in sel_fids)
@@ -2541,7 +2602,7 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
 
         buf = _io.StringIO()
         io.save(buf, AS_Select(selected_ids, skip_map), preserve_atom_numbering=True)
-        main_pdb_text = buf.getvalue()
+        main_pdb_text = _restore_four_char_resnames(complex_struct, selected_ids, buf.getvalue())
 
         output_path = args.output_pdb[0]
         Path(output_path).expanduser().parent.mkdir(parents=True, exist_ok=True)

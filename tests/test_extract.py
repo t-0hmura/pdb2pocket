@@ -502,7 +502,7 @@ def test_compute_charge_summary_warns_for_unmatched_mapping_entries(monkeypatch)
     assert len(warnings) == 1
     assert "ABS, MG" in warnings[0]
     assert "matched no unknown" in warnings[0]
-    assert "Use -q to override" in warnings[0]
+    assert "-q" not in warnings[0]  # pdb2pocket has no -q option
 
 
 def test_compute_charge_summary_accepts_exact_known_ion_mapping(monkeypatch):

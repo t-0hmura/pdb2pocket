@@ -25,7 +25,15 @@ from pdb2pocket.altloc import (
     occupancy_rank,
     parsed_occupancy,
 )
-from pdb2pocket.residue_data import TERMINAL_RESNAME_BASE, WATER_RES
+from pdb2pocket.residue_data import (
+    C_TERMINAL_RESNAMES,
+    N_TERMINAL_RESNAMES,
+    TERMINAL_RESNAME_BASE,
+    WATER_RES,
+)
+
+# Terminal names that PDB files write in columns 18-21 (NPRO, CGLU, NTER).
+_FOUR_CHAR_RESNAMES = N_TERMINAL_RESNAMES | C_TERMINAL_RESNAMES
 
 
 logger = logging.getLogger(__name__)
@@ -531,7 +539,7 @@ def read_pdb_atom_sites(
             altloc = line[16 + offset : 17 + offset].strip()
             # Amber terminal names (NPRO) may fill columns 18-21.
             resname = line[17 + offset : 21 + offset].strip()
-            if resname not in TERMINAL_RESNAME_BASE:
+            if resname not in _FOUR_CHAR_RESNAMES:
                 resname = line[17 + offset : 20 + offset].strip()
             chain = line[21 + offset : 22 + offset].strip()
 
@@ -943,6 +951,7 @@ def attach_template_metadata(structure: Any, template: CoordinateTemplate) -> No
         residue.xtra.setdefault("p2r_auth_resseq", record.resseq)
         residue.xtra.setdefault("p2r_auth_icode", record.icode)
         residue.xtra.setdefault("p2r_auth_resname", record.resname)
+        residue.xtra.setdefault("p2r_auth_segid", record.segid)
 
 
 def residue_auth_identity(residue: Any) -> tuple[str, str, str, str]:
@@ -958,8 +967,8 @@ def residue_auth_identity(residue: Any) -> tuple[str, str, str, str]:
 def standard_resname(residue: Any) -> str:
     """Return the residue name used for chemistry; Amber terminal names read as the standard residue."""
 
-    auth = str(residue.xtra.get("p2r_auth_resname", "")).upper()
-    return TERMINAL_RESNAME_BASE.get(auth, residue.get_resname())
+    auth = str(residue.xtra.get("p2r_auth_resname", residue.get_resname())).strip().upper()
+    return TERMINAL_RESNAME_BASE.get(auth, auth)
 
 
 def restore_pdb_terminal_resnames(structure: Any, pdb_path: Path | str) -> None:
@@ -974,7 +983,7 @@ def restore_pdb_terminal_resnames(structure: Any, pdb_path: Path | str) -> None:
             if not line.startswith(("ATOM  ", "HETATM")):
                 continue
             name = line[17:21].strip()
-            if name not in TERMINAL_RESNAME_BASE:
+            if name not in _FOUR_CHAR_RESNAMES:
                 continue
             try:
                 names[(line[21:22] or " ", int(line[22:26]), line[26:27] or " ")] = name

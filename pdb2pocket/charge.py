@@ -63,7 +63,8 @@ def _residue_key_from_res(res) -> ResidueKey:
     """
     chain_id, resseq, icode, resname = residue_auth_identity(res)
     hetflag = str(res.id[0])
-    return (chain_id, hetflag, str(resseq), icode, resname)
+    segid = str(res.xtra.get("p2r_auth_segid", getattr(res, "segid", "")) or "").strip()
+    return (chain_id, hetflag, str(resseq), icode, resname, segid)
 
 
 def _residue_key_from_fid(structure, fid: Tuple) -> ResidueKey:
@@ -80,9 +81,12 @@ def _residue_name(res) -> str:
 
 
 def _has_n_terminal_hydrogens(resname: str, atom_names: Set[str]) -> bool:
-    """NH3+ has H1-H3; the PRO/HYP ring NH2+ has two of them (Amber: H2, H3)."""
-    count = len({"H1", "H2", "H3"} & atom_names)
-    return count >= 2 if resname in {"PRO", "HYP"} else count == 3
+    """NH3+ has H1-H3 (CHARMM: HT1-HT3); the PRO/HYP ring NH2+ has two of them
+    (Amber: H2, H3; CHARMM: HN1, HN2)."""
+    count = max(len({"H1", "H2", "H3"} & atom_names), len({"HT1", "HT2", "HT3"} & atom_names))
+    if resname in {"PRO", "HYP"}:
+        return max(count, len({"HN1", "HN2"} & atom_names)) >= 2
+    return count == 3
 
 
 # ---- helper for parsing --ligand-charge (number or 'RES:Q' mapping) ----
@@ -226,7 +230,7 @@ def compute_charge_summary(structure,
     neutral_ids = neutral_ids or set()
     terminal_corrections: List[Tuple[str, Any, int]] = []
 
-    per_map: Dict[ResidueKey, float] = {}
+    per_map: Dict[Tuple, float] = {}  # full-id -> charge
     aa_charge = 0.0
     total = 0.0
 
@@ -241,13 +245,23 @@ def compute_charge_summary(structure,
     for fid in fids_in_order:
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         rn = _residue_name(res)
-        key = _residue_key_from_res(res)
         if rn in WATER_RES:
             q = 0.0
         elif rn in amino_acids:
             # A main-chain fragment without its side chain (--selection rule) is neutral
             # apart from a kept terminal group.
             q = 0.0 if fid in neutral_ids else float(amino_acids[rn])
+            if rn in {"NTER", "CTER"}:
+                # The generic names carry only the terminal charge: count it while the
+                # terminal group is in the model.
+                kept = fid in (keep_ncap_ids if rn == "NTER" else keep_ccap_ids)
+                q = float(amino_acids[rn]) if kept else 0.0
+            elif (rn in {"HIS", "HID", "HIE"} and fid not in neutral_ids
+                    and {"HD1", "HE2"} <= {a.get_name() for a in res}):
+                _echo_warning(
+                    "[extract] %s has H on both ring N (HD1 and HE2) but counts 0 by its "
+                    "name %s; name it HIP to count +1.",
+                    _fmt_fid(structure, fid), residue_auth_identity(res)[3])
             # Terminal-cap charge: a residue at a true chain terminus whose
             # terminal cap is KEPT (keep_ncap_ids / keep_ccap_ids from the
             # truncation logic) carries an ionized-terminus formal charge that
@@ -281,7 +295,7 @@ def compute_charge_summary(structure,
             unknown_fids.append(fid)
             if fid in substrate_ids:
                 unknown_substrate_fids.append(fid)
-        per_map[key] = q
+        per_map[fid] = q
         total += q
 
     # Apply --ligand-charge if provided
@@ -293,11 +307,9 @@ def compute_charge_summary(structure,
         if targets:
             per_res_val = float(total_spec) / float(len(targets))
             for fid in targets:
-                key = _residue_key_from_fid(structure, fid)
-                per_map[key] = per_res_val
+                per_map[fid] = per_res_val
             # recompute totals
             total = sum(per_map.values())
-            aa_charge = sum(q for k, q in per_map.items() if k[4] in amino_acids)
         else:
             _echo_warning(
                 "[extract] --ligand-charge %s was provided but no unknown "
@@ -310,8 +322,7 @@ def compute_charge_summary(structure,
             res = structure[fid[1]][fid[2]].child_dict[fid[3]]
             rn = _residue_name(res)
             if rn in mapping_spec:
-                key = _residue_key_from_fid(structure, fid)
-                per_map[key] = float(mapping_spec[rn])
+                per_map[fid] = float(mapping_spec[rn])
                 matched_resnames.add(rn)
         # The Colab charge editor shows locked, authoritative ion charges in
         # the generated -l mapping so the complete charge choice is visible.
@@ -330,7 +341,7 @@ def compute_charge_summary(structure,
                 "unknown (non-dictionary) selected residue%s and %s ignored. "
                 "Standard/modified amino acids, ions, and water use the "
                 "internal charge tables; otherwise check the input and "
-                "residue selector. Use -q to override the derived total charge.",
+                "residue selector.",
                 "y" if len(unmatched_resnames) == 1 else "ies",
                 ", ".join(unmatched_resnames),
                 "" if len(unmatched_resnames) == 1 else "s",
@@ -338,20 +349,24 @@ def compute_charge_summary(structure,
             )
         # recompute totals
         total = sum(per_map.values())
-        aa_charge = sum(q for k, q in per_map.items() if k[4] in amino_acids)
 
     # Net ligand and ion charges
-    unknown_keys = {_residue_key_from_fid(structure, fid) for fid in unknown_fids}
-    ligand_total = sum(per_map[k] for k in unknown_keys)
+    ligand_total = sum(per_map[fid] for fid in unknown_fids)
     ion_total = sum(q for _, q in ion_entries)
 
-    # Build per‑resname mapping for unknown residues (after applying any overrides)
-    unknown_residue_charges: Dict[str, float] = {}
+    # Build per‑resname mapping for unknown residues (after applying any overrides);
+    # residues of one name with different charges are listed one by one.
+    fids_by_name: Dict[str, List[Tuple]] = {}
     for fid in unknown_fids:
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
-        rn = _residue_name(res)
-        key = _residue_key_from_fid(structure, fid)
-        unknown_residue_charges[rn] = float(per_map[key])
+        fids_by_name.setdefault(_residue_name(res), []).append(fid)
+    unknown_residue_charges: Dict[str, float] = {}
+    for rn, fids in fids_by_name.items():
+        if len({per_map[fid] for fid in fids}) == 1:
+            unknown_residue_charges[rn] = float(per_map[fids[0]])
+        else:
+            for fid in fids:
+                unknown_residue_charges[_fmt_fid(structure, fid)] = float(per_map[fid])
 
     return {
         "total_charge": float(total),
