@@ -27,6 +27,7 @@ from pdb2pocket.cli import ExtractCommand, configure_cli
 from pdb2pocket.structure_formats import (
     CIF_SUFFIXES,
     attach_template_metadata,
+    companion_cif_path,
     coordinate_template_for,
     register_output_template_and_write_cif,
     residue_auth_identity,
@@ -137,9 +138,9 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     "-o", "--output", "output_pdb",
     type=str, multiple=True, default=(),
     help=(
-        "Output PDB path(s). For mmCIF or oversized-PDB input, a .cif companion with "
-        "the original chain/residue IDs is written automatically. One path creates multi-MODEL "
-        "output; N paths create one output per input."
+        "Output PDB path(s); a path ending in .cif or .mmcif is written as mmCIF. For mmCIF or "
+        "oversized-PDB input, a .cif companion with the original chain/residue IDs is written "
+        "automatically. One path creates multi-MODEL output; N paths create one output per input."
     ),
 )
 @click.option(
@@ -304,7 +305,7 @@ def cli(
 
         # Determine output directory from the first output PDB path
         first_output = (output_list or ["model.pdb"])[0]
-        out_dir = _Path(first_output).resolve().parent
+        out_dir = _Path(first_output).expanduser().resolve().parent
 
         counts = result.get("counts", [{}])
         first_counts = counts[0] if counts else {}
@@ -321,7 +322,7 @@ def cli(
             "ion_charges": charge_summary.get("ion_charges"),
             "unknown_residue_charges": charge_summary.get("unknown_residue_charges"),
             "n_link_hydrogens": result.get("n_link_hydrogens", 0),
-            "files": {_Path(o).name: str(o) for o in result.get("outputs", [])},
+            "files": {os.path.relpath(_Path(o).resolve(), out_dir): str(o) for o in result.get("outputs", [])},
             "center": substrate_pdb,
             "selection": selection,
             **({"max_atoms": max_atoms, "min_atoms": min_atoms} if selection == "rule"
@@ -389,6 +390,29 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
         )
         for model in models[1:]:
             structure.detach_child(model.id)
+    from pdb2pocket.add_elem_info import guess_element
+
+    unknown_elem = []
+    for a in structure.get_atoms():
+        if str(getattr(a, "element", "") or "").strip().upper() != "X":
+            continue
+        # Bio.PDB sets X when columns 77-78 hold no element and it cannot read the
+        # atom name; use the rules of the normalized path (CAA1 is C, HO1 is H).
+        residue = a.get_parent()
+        guessed = guess_element(a.get_fullname(), residue.get_resname(), residue.id[0] != " ")
+        if guessed:
+            a.element = guessed.upper()
+        else:
+            unknown_elem.append(a)
+    if unknown_elem:
+        _echo_warning(
+            "Input '%s': %d atom(s) have no element symbol in PDB columns 77-78 and none can be "
+            "inferred from the atom name; they are written with element X (%s).",
+            path,
+            len(unknown_elem),
+            ", ".join(_atom_boundary_label(a) for a in unknown_elem[:5])
+            + (", ..." if len(unknown_elem) > 5 else ""),
+        )
     missing_elem = [a for a in structure.get_atoms() if not (getattr(a, "element", "") or "").strip()]
     if missing_elem:
         raise ValueError(
@@ -783,13 +807,45 @@ def _normalized_element(atom: PDB.Atom.Atom) -> str:
 
 
 def _residue_label(residue: PDB.Residue.Residue) -> str:
-    chain = residue.get_parent().id or "-"
-    icode = str(residue.id[2]).strip()
-    return f"{chain}:{residue.get_resname()}:{residue.id[1]}{icode}"
+    chain, resseq, icode, resname = residue_auth_identity(residue)
+    return f"{chain or ' '}:{resname}:{resseq}{icode}"
+
+
+def _auth_number(residue: PDB.Residue.Residue):
+    """The input's residue number (an int when it is one)."""
+    resseq = residue_auth_identity(residue)[1]
+    try:
+        return int(resseq)
+    except ValueError:
+        return resseq
 
 
 def _atom_boundary_label(atom: PDB.Atom.Atom) -> str:
-    return f"{_residue_label(atom.get_parent())}:{atom.get_name()}"
+    record = atom.xtra.get("p2r_atom_site")
+    name = record.atom_name if record is not None else atom.get_name()
+    return f"{_residue_label(atom.get_parent())}:{name}"
+
+
+def _warn_unrecognized_amino_acids(structure, selected_ids, substrate_ids,
+                                   amino_acids: Mapping[str, int], tag: str = "[extract]") -> None:
+    """Warn about selected residues with N, CA, C and O whose name is not an amino acid."""
+    _bb_full = {"N", "CA", "C", "O"}
+    for fid in selected_ids:
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        resname = standard_resname(res)
+        if resname in amino_acids or resname in WATER_RES:
+            continue
+        if fid in substrate_ids:
+            continue
+        res_atoms = {a.get_name() for a in res}
+        if _bb_full.issubset(res_atoms):
+            _echo_info(
+                "%s WARNING: Residue %s %s may be an amino acid "
+                "(has N, CA, C, O) but is not recognized as a standard residue name. "
+                "Backbone truncation was not applied. "
+                "Consider preparing the active site model manually.",
+                tag, resname, _auth_number(res),
+            )
 
 
 def _find_uncapped_boundary_cuts(
@@ -1165,7 +1221,8 @@ def _report_rule_selection(structure, units, unit_ids, removed, added, n_atoms, 
     from pdb2pocket.selection import TIER_NAMES
 
     first = sum(1 for u in units.values() if u.sphere == 1)
-    _echo_info("%s Rule selection: %d first-sphere and %d second-sphere residues/waters.",
+    _echo_info("%s Rule selection: %d first-sphere and %d second-sphere units "
+               "(residues, waters and peptide units).",
                tag, first, len(units) - first)
     for fid, unit in removed:
         _echo_info("%s   removed %s (%s, %.2f angstrom) to stay within --max-atoms %d.",
@@ -1543,7 +1600,7 @@ def _format_linkH_block(link_coords: List[Tuple[float, float, float]],
     serial = start_serial
     resseq = 1
     for (x, y, z) in link_coords:
-        serial += 1
+        serial = serial % 99_999 + 1  # stay within the five serial columns
         line = (
             f"HETATM{serial:5d} "
             f"{'HL':>4s} "
@@ -1775,7 +1832,7 @@ def _guard_extract_output_paths(args) -> None:
 
     outputs = args.output_pdb[:1] if len(args.complex_pdb) == 1 else args.output_pdb
     for output in map(Path, outputs):
-        for candidate in (output, output.with_suffix(".cif")):
+        for candidate in (output, companion_cif_path(output)):
             destination = candidate.expanduser().resolve()
             for source in sources:
                 input_path = source.expanduser().resolve()
@@ -2080,6 +2137,9 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
             )
     _echo_info("[extract:multi] link-H targets common across models: %d.", len(ref_targets))
 
+    _warn_unrecognized_amino_acids(structs[0], selected_ids_per_struct[0], substrate_idsets_per_struct[0],
+                                   amino_acids, tag="[extract:multi]")
+
     # ==== Write outputs ====
     per_file_outputs = (len(args.output_pdb) == len(paths))
     if not per_file_outputs and len(args.output_pdb) != 1:
@@ -2142,6 +2202,16 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
         neutral_ids=_keys_to_fids(structs[0], neutral_keys),
         amino_acids=amino_acids,
     )
+
+    if per_file_outputs:
+        written = [Path(p).expanduser().resolve(strict=False) for p in args.output_pdb]
+        companions = [companion_cif_path(p) for p, t in zip(written, output_templates)
+                      if t is not None and companion_cif_path(p) != p]
+        if len(set(companions)) != len(companions) or set(companions) & set(written):
+            raise ValueError(
+                "[extract:multi] The .cif companion of one -o/--output path is another output "
+                "or another companion; give the outputs distinct names."
+            )
 
     outputs: List[str] = []
     if per_file_outputs:
@@ -2295,16 +2365,27 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
     # default output names
     if args.output_pdb is None:
         if len(args.complex_pdb) > 1:
-            # multiple inputs → per-file outputs: model_{original_filename}.pdb
-            args.output_pdb = [
+            # multiple inputs → per-file outputs: model_{original_filename}.pdb,
+            # model_{original_filename}_{input number}.pdb where file names repeat
+            names = [
                 f"model_{os.path.splitext(os.path.basename(p))[0]}.pdb"
                 for p in args.complex_pdb
             ]
+            args.output_pdb = [
+                name if names.count(name) == 1 else f"{name[:-4]}_{index}.pdb"
+                for index, name in enumerate(names, start=1)
+            ]
         else:
             args.output_pdb = ['model.pdb']
+    args.complex_pdb = [os.path.expanduser(p) for p in args.complex_pdb]
+    args.output_pdb = [os.path.expanduser(p) for p in args.output_pdb]
 
     # Single-structure path
     if len(args.complex_pdb) == 1:
+        if len(args.output_pdb) != 1:
+            raise click.UsageError(
+                f"One input takes one -o/--output path; got {len(args.output_pdb)}."
+            )
         _guard_extract_output_paths(args)
         complex_struct = load_structure(args.complex_pdb[0], "complex")
 
@@ -2312,7 +2393,7 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
         substrate_residues = resolve_substrate_residues(complex_struct, args.substrate_pdb)
         substrate_ids = {r.get_full_id() for r in substrate_residues}
         _echo_info("[extract] Center residues matched: resseq %s",
-                     [r.id[1] for r in substrate_residues])
+                     [_auth_number(r) for r in substrate_residues])
 
         neutral_ids: Set[Tuple] = set()
         if getattr(args, "selection", "rule") == "rule":
@@ -2402,24 +2483,7 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
         _echo_info("[extract] Atoms after truncation: %d", kept_atoms, level=1)
 
         # Warn about non-standard residues that may be amino acids
-        _bb_full = {"N", "CA", "C", "O"}
-        for fid in selected_ids:
-            res = complex_struct[fid[1]][fid[2]].child_dict[fid[3]]
-            resname = standard_resname(res)
-            if resname in amino_acids or resname in WATER_RES:
-                continue
-            if fid in substrate_ids:
-                continue
-            res_atoms = {a.get_name() for a in res}
-            if _bb_full.issubset(res_atoms):
-                _resseq = res.get_id()[1]
-                _echo_info(
-                    "[extract] WARNING: Residue %s %d may be an amino acid "
-                    "(has N, CA, C, O) but is not recognized as a standard residue name. "
-                    "Backbone truncation was not applied. "
-                    "Consider preparing the active site model manually.",
-                    resname, _resseq,
-                )
+        _warn_unrecognized_amino_acids(complex_struct, selected_ids, substrate_ids, amino_acids)
 
         # Charge summary (single model)
         charge_summary = compute_charge_summary(
@@ -2563,6 +2627,8 @@ def extract_api(complex_pdb: List[str],
     dict
         Same structure as `extract(..., api=True)`.
     """
+    if not complex_pdb:
+        raise ValueError("complex_pdb must list at least one input structure.")
     if not output:
         output = ['model.pdb']
     if selection not in ("rule", "radius"):
