@@ -354,11 +354,11 @@ class TestIonDictCaseFolding:
         raise AssertionError("ION dict literal not found in residue_data.py via AST")
 
 
-def test_modified_residues_of_the_mlmm_table_are_amino_acids():
+def test_ambiguous_modified_residue_charges_require_explicit_input():
     from pdb2pocket.residue_data import AMINO_ACIDS
 
     for residue in ("PYL", "LLP", "SEC", "CSO", "CSX"):
-        assert AMINO_ACIDS[residue] == 0
+        assert residue not in AMINO_ACIDS
 
 
 def test_modified_residue_overrides_existing_charge_for_one_extract_call(tmp_path):

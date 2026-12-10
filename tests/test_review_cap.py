@@ -230,11 +230,13 @@ def test_zero_radius_disables_radius_selection_and_keeps_the_namespace(tmp_path)
 
 
 @pytest.mark.parametrize("selection", ["rule", "radius"])
-def test_residue_before_a_modified_residue_keeps_its_peptide_bond(tmp_path, selection):
+def test_carbonyl_carbon_before_an_unlisted_residue_gets_a_cap_hydrogen(tmp_path, selection):
+    # CSO is not in the residue table (its charge needs --modified-residue), so ALA 2 ends
+    # at its C; the cut ALA 2 C - CSO 3 N gets a cap H on the carbon.
     rows = _rows(rename={3: "CSO"})
     rows.append(_lig(_beyond(_xyz(rows, 2, "O"), _xyz(rows, 2, "C"), 2.4)))
     model, result = _run(tmp_path, rows, "LIG", selection=selection)
-    assert "N" in model[("CSO", 3)]
+    assert ("CSO", 3) not in model and {"C", "O"} <= model[("ALA", 2)]
     assert result["uncapped_boundaries"] == []
 
 
