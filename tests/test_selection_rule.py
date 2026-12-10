@@ -408,3 +408,27 @@ def test_charged_groups_for_salt_bridges(tmp_path, resname, names, expected):
 
     groups = _charged_groups(_one_residue(tmp_path, resname, names))
     assert [(sign, {a.get_name() for a in atoms}) for sign, atoms in groups] == expected
+
+
+def test_c_terminal_main_chain_of_a_selected_residue_brings_no_salt_bridge(tmp_path):
+    # ALA 1 touches the center with CB only, so its C-terminal O/OXT stay out of the model;
+    # LYS 5 NZ is 2.8 Å from that OXT and far from the center and from CB.
+    rows = [
+        ("ATOM", "N", "ALA", 1, (0.0, 0.0, 0.0)), ("ATOM", "CA", "ALA", 1, (1.46, 0.0, 0.0)),
+        ("ATOM", "C", "ALA", 1, (2.0, 1.42, 0.0)), ("ATOM", "O", "ALA", 1, (1.3, 2.42, 0.0)),
+        ("ATOM", "OXT", "ALA", 1, (3.25, 1.6, 0.0)), ("ATOM", "CB", "ALA", 1, (2.0, -0.8, 1.2)),
+    ]
+    for i, name in enumerate(("NZ", "CE", "CD", "CG", "CB", "CA", "N")):
+        rows.append(("ATOM", name, "LYS", 5, (4.25 + 1.5 * i, 4.2, 0.0)))
+    rows += [("ATOM", "C", "LYS", 5, (11.75, 5.7, 0.0)), ("ATOM", "O", "LYS", 5, (11.75, 6.9, 0.0)),
+             ("HETATM", "C1", "LIG", 200, (2.0, -2.3, 3.6))]
+    source = tmp_path / "in.pdb"
+    source.write_text("".join(_atom_line(rec, i, name, resname, resseq, xyz, name[0])
+                              for i, (rec, name, resname, resseq, xyz) in enumerate(rows, start=1))
+                      + "END\n", encoding="utf-8")
+    output = tmp_path / "model.pdb"
+    extract_api([str(source)], "LIG", [str(output)])
+
+    residues = _residues(output)
+    assert set(residues) == {("ALA", 1)}
+    assert _heavy_names(residues, ("ALA", 1)) == {"CB"}

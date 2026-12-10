@@ -361,11 +361,14 @@ def classify_residues(
         if _is_metal(res) or is_water(res) or contacts(res, center_np, center_heavy, center_metals):
             unit.polar = True
 
-    # Second sphere: salt-bridge partners of selected charged groups. A partner whose
-    # charged group is a C-terminal carboxylate enters as its C-terminal group.
+    # Second sphere: salt-bridge partners of the charged side chains selected so far (a
+    # selected residue keeps no main chain here). A partner whose charged group is a
+    # C-terminal carboxylate enters as its C-terminal group.
     for fid in list(units):
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         for sign, charged in _charged_groups(res):
+            if any(is_main_chain(a) for a in charged):
+                continue
             for atom in _within(ns, charged, SALT_BRIDGE_CUTOFF):
                 other = atom.get_parent()
                 ofid = other.get_full_id()
