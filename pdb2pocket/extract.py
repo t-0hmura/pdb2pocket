@@ -1864,6 +1864,11 @@ def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
     - Spot‑check ordering at the beginning and end of the atom list; if mismatched there (and overall lists differ),
       raise an error.
     """
+    # The input's atom name: Bio.PDB holds only its first four characters. A PDB input has no
+    # longer name to compare.
+    templates = [getattr(st, "_p2r_coordinate_template", None) for st in structs]
+    full_names = all(t is not None and t.source_format == "mmcif" for t in templates)
+
     def signature(st: PDB.Structure.Structure) -> List[str]:
         sig: List[str] = []
         for model in st:
@@ -1874,9 +1879,7 @@ def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
                     base = f"{auth_chain}|{het}|{auth_resseq}{auth_icode}|{auth_resname}"
                     for atom in res:
                         element = str(getattr(atom, "element", "") or "").strip().upper()
-                        # The input's atom name: Bio.PDB holds only its first four characters.
-                        record = atom.xtra.get("p2r_atom_site")
-                        name = record.atom_name if record is not None else atom.get_name()
+                        name = atom.xtra["p2r_atom_site"].atom_name if full_names else atom.get_name()
                         sig.append(base + f"|{name}|{element}")
         return sig
     sig0 = signature(structs[0])
