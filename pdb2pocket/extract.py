@@ -370,6 +370,22 @@ def _check_selection_options(ctx: click.Context, selection: str, max_atoms: int,
             raise click.UsageError(f"{', '.join(unused)} apply to --selection rule.")
 
 
+class _ExtractStructureBuilder(PDB.StructureBuilder.StructureBuilder):
+    """Use the element rules of the normalized path for blank element columns; Bio.PDB
+    reads CL1 as C and a heme FE as F."""
+
+    def init_atom(self, name, coord, b_factor, occupancy, altloc, fullname,
+                  serial_number=None, element=None):
+        if not element and self.residue is not None:
+            from pdb2pocket.add_elem_info import guess_element
+
+            residue = self.residue
+            guessed = guess_element(fullname, residue.get_resname(), residue.id[0] != " ")
+            if guessed:
+                element = guessed.upper()
+        super().init_atom(name, coord, b_factor, occupancy, altloc, fullname, serial_number, element)
+
+
 def load_structure(path: str, name: str) -> PDB.Structure.Structure:
     """
     Load PDB/mmCIF through the common internal-PDB bridge.
@@ -379,7 +395,7 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
 
     prepared = prepare_input_structure(Path(path))
     try:
-        parser = PDB.PDBParser(QUIET=True)
+        parser = PDB.PDBParser(QUIET=True, structure_builder=_ExtractStructureBuilder())
         structure = parser.get_structure(name, str(prepared.geom_path))
         template = prepared.structure_template or coordinate_template_for(prepared.geom_path)
         if template is not None:
@@ -402,6 +418,7 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
     from pdb2pocket.add_elem_info import guess_element
 
     unknown_elem = []
+    massless = []
     for a in structure.get_atoms():
         if str(getattr(a, "element", "") or "").strip().upper() != "X":
             continue
@@ -409,10 +426,17 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
         # atom name; use the rules of the normalized path (CAA1 is C, HO1 is H).
         residue = a.get_parent()
         guessed = guess_element(a.get_fullname(), residue.get_resname(), residue.id[0] != " ")
-        if guessed:
+        if guessed == "EP":
+            massless.append(a)
+        elif guessed:
             a.element = guessed.upper()
         else:
             unknown_elem.append(a)
+    if massless:
+        # The extra point of a TIP4P, OPC or TIP5P water is no atom of a QM or ML model.
+        for a in massless:
+            a.get_parent().detach_child(a.get_id())
+        _echo_info("[extract] Input '%s': left out %d massless site(s) of water.", path, len(massless))
     if unknown_elem:
         _echo_warning(
             "Input '%s': %d atom(s) have no element symbol in PDB columns 77-78 and none can be "
@@ -1830,7 +1854,10 @@ def _assert_atom_ordering_identical(structs: List[PDB.Structure.Structure]):
                     base = f"{auth_chain}|{het}|{auth_resseq}{auth_icode}|{auth_resname}"
                     for atom in res:
                         element = str(getattr(atom, "element", "") or "").strip().upper()
-                        sig.append(base + f"|{atom.get_name()}|{element}")
+                        # The input's atom name: Bio.PDB holds only its first four characters.
+                        record = atom.xtra.get("p2r_atom_site")
+                        name = record.atom_name if record is not None else atom.get_name()
+                        sig.append(base + f"|{name}|{element}")
         return sig
     sig0 = signature(structs[0])
     for i in range(1, len(structs)):
@@ -2402,6 +2429,10 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
         cif_path = register_output_template_and_write_cif(
             out_path,
             output_templates[0] if output_templates else None,
+            formal_charge_frames=[
+                None if t is None else [record.formal_charge for record in t.records]
+                for t in output_templates
+            ],
         )
         if cif_path is not None:
             outputs.append(str(cif_path))

@@ -410,6 +410,145 @@ def test_blank_chain_ion_tag_has_no_chain_separator(tmp_path):
     assert [tag for tag, _q in result["charge_summary"]["ion_charges"]] == ["201 MG"]
 
 
+def _frame_cif(path, atoms, charges=()):
+    """mmCIF of one ligand; atoms are (name, element, x), charges their formal charges."""
+    cols = ["group_PDB", "type_symbol", "label_atom_id", "label_comp_id", "label_asym_id", "label_seq_id",
+            "Cartn_x", "Cartn_y", "Cartn_z", "pdbx_formal_charge", "auth_seq_id", "auth_asym_id"]
+    rows = [f"HETATM {el} {name} LIG B . {x:.3f} 0.0 0.0 {q} 1 B\n"
+            for (name, el, x), q in zip(atoms, charges or ["?"] * len(atoms))]
+    path.write_text("data_t\nloop_\n" + "".join(f"_atom_site.{c}\n" for c in cols) + "".join(rows), encoding="utf-8")
+    return str(path)
+
+
+def test_frames_that_swap_atoms_with_long_names_are_rejected(tmp_path):
+    a = _frame_cif(tmp_path / "a.cif", [("CARB1", "C", 0.0), ("CARB2", "C", 1.5)])
+    b = _frame_cif(tmp_path / "b.cif", [("CARB2", "C", 1.6), ("CARB1", "C", 0.1)])
+    with pytest.raises(ValueError, match="Atom order mismatch"):
+        extract_api([a, b], "LIG", [str(tmp_path / "model.cif")])
+    same = _frame_cif(tmp_path / "c.cif", [("CARB1", "C", 0.1), ("CARB2", "C", 1.6)])
+    assert extract_api([a, same], "LIG", [str(tmp_path / "model.cif")])["counts"][1]["kept_atoms"] == 2
+
+
+@pytest.mark.parametrize("name", ["model.pdb", "model.cif"])
+def test_each_frame_of_a_combined_mmcif_has_its_own_formal_charges(tmp_path, name):
+    a = _frame_cif(tmp_path / "a.cif", [("N1", "N", 0.0), ("O1", "O", 1.4)], ["0", "-1"])
+    b = _frame_cif(tmp_path / "b.cif", [("N1", "N", 0.0), ("O1", "O", 1.4)], ["1", "?"])
+    extract_api([a, b], "LIG", [str(tmp_path / name)])
+    data = MMCIF2Dict(str(tmp_path / "model.cif"))
+    assert data["_atom_site.pdbx_PDB_model_num"] == ["1", "1", "2", "2"]
+    assert data["_atom_site.pdbx_formal_charge"] == ["0", "-1", "1", "."]
+
+
+def test_a_cif_output_is_read_again_in_the_same_process(tmp_path):
+    first = tmp_path / "first.cif"
+    for source in (_peptide_lig(tmp_path / "in.pdb"),
+                   _cif(tmp_path / "in.cif", _peptide_rows() + [("HETATM", "C1", "LIG", 200, LIG_NEAR_ALA2)])):
+        kept = extract_api([str(source)], "LIG", [str(first)])["counts"][0]["kept_atoms"]
+        again = extract_api([str(first)], "LIG", [str(tmp_path / "again.pdb")], selection="radius", radius=100.0)
+        assert again["counts"][0]["raw_atoms"] >= kept > 1
+
+
+@pytest.mark.parametrize("selection", ["rule", "radius"])
+def test_mmcif_residue_order_does_not_change_the_model(tmp_path, selection):
+    rows = _peptide_rows()
+    lig = [("HETATM", "C1", "LIG", 200, LIG_NEAR_ALA2)]
+    blocks = [[r for r in rows if r[3] == n] for n in range(1, 15)]
+    models = []
+    for i, order in enumerate((blocks, blocks[::-1], blocks[7:] + blocks[:7])):
+        src = _cif(tmp_path / f"{i}.cif", [r for block in order for r in block] + lig)
+        out = tmp_path / f"model{i}.pdb"
+        extract_api([str(src)], "LIG", [str(out)], selection=selection, radius=3.5)
+        models.append(out.read_text(encoding="utf-8").splitlines())
+    kept = [sorted(line[12:20] + line[30:54] for line in model) for model in models]
+    assert kept[1] == kept[0] and kept[2] == kept[0]
+    assert models[1] == models[0] and models[2] == models[0]
+
+
+def test_mmcif_rows_keep_their_order_when_the_numbers_restart(tmp_path):
+    from pdb2pocket.structure_formats import read_mmcif_atom_sites
+
+    # A tag numbered 901-903 before residue 1, and two chains under one label_asym_id.
+    tagged = [r[:3] + ((900 + r[3] if r[3] < 4 else r[3] - 3),) + r[4:] for r in _peptide_rows()]
+    far = [r[:4] + (tuple(c + 50.0 for c in r[4]),) for r in _peptide_rows()]
+    for name, rows in (("tag", tagged), ("two", _peptide_rows() + far)):
+        records = read_mmcif_atom_sites(_cif(tmp_path / f"{name}.cif", rows))
+        assert [(r.atom_name, r.x) for r in records] == [(r[1], pytest.approx(r[4][0])) for r in rows]
+
+
+def _no_elements(path, lines):
+    path.write_text("".join(line[:76].rstrip() + "\n" for line in lines) + "END\n", encoding="utf-8")
+    return str(path)
+
+
+def test_blank_element_columns_are_read_from_leap_names(tmp_path):
+    # LEaP starts atom names in column 14 and writes no element.
+    atoms = [("C1", "LIG", 1, (0.0, 0.0, 0.0)), ("CL1", "LIG", 1, (1.74, 0.0, 0.0)),
+             ("BR1", "LIG", 1, (-1.2, 1.5, 0.0)), ("F1", "LIG", 1, (-0.6, -1.2, 0.0)),
+             ("FE", "HEM", 2, (0.0, 0.0, 3.2)), ("NA", "HEM", 2, (0.0, 2.0, 3.2)),
+             ("CA", "CA", 3, (0.0, 0.0, -3.0)), ("ZN", "ZN", 4, (0.0, -3.0, -1.0))]
+    lines = [_line("ATOM", i, f" {name}", resname, resseq, xyz) for i, (name, resname, resseq, xyz) in
+             enumerate(atoms, start=1)]
+    out = tmp_path / "model.pdb"
+    extract_api([_no_elements(tmp_path / "in.pdb", lines)], "LIG,HEM,CA,ZN", [str(out)])
+    elements = [line[76:78].strip() for line in out.read_text(encoding="utf-8").splitlines() if line.startswith("ATOM")]
+    assert elements == ["C", "CL", "BR", "F", "FE", "N", "CA", "ZN"]
+
+
+def test_blank_element_columns_give_the_model_of_the_file_with_elements(tmp_path):
+    source = _peptide_lig(tmp_path / "in.pdb")
+    blank = _no_elements(tmp_path / "blank.pdb", [line for line in source.read_text(encoding="utf-8").splitlines(True)
+                                                  if line.startswith(("ATOM", "HETATM"))])
+    models = []
+    for name, path in (("a.pdb", source), ("b.pdb", blank)):
+        extract_api([str(path)], "LIG", [str(tmp_path / name)])
+        models.append((tmp_path / name).read_text(encoding="utf-8"))
+    assert models[0] == models[1]
+
+
+def test_a_lone_altloc_label_is_normalized(tmp_path):
+    line = _line("HETATM", 1, "C1", "LIG", 200, (0.0, 0.0, 0.0), "C", altloc="A")
+    src = tmp_path / "in.pdb"
+    src.write_text(line + _line("HETATM", 2, "O1", "LIG", 200, (1.4, 0.0, 0.0), "O") + "END\n", encoding="utf-8")
+    out = tmp_path / "model.pdb"
+    result = extract_api([str(src)], "LIG", [str(out)])
+    assert [text[16] for text in out.read_text(encoding="utf-8").splitlines() if text.startswith("HETATM")] == [" ", " "]
+    assert result["outputs"] == [str(out), str(tmp_path / "model.cif")]
+
+
+_WATER_SITES = {"EPW": ["EPW"], "MW": ["MW"], "LP": ["LP1", "LP2"]}
+
+
+@pytest.mark.parametrize("sites", _WATER_SITES.values(), ids=_WATER_SITES)
+@pytest.mark.parametrize("form", ["pdb", "blank", "altloc", "cif"])
+@pytest.mark.parametrize("selection", ["rule", "radius"])
+def test_massless_water_sites_are_left_out(tmp_path, capsys, sites, form, selection):
+    atoms = [("O1", "LIG", 1, (0.0, 0.0, 0.0), "O"), ("C1", "LIG", 1, (-1.4, 0.0, 0.0), "C"),
+             ("O", "WAT", 2, (2.5, 0.0, 0.0), "O"), ("H1", "WAT", 2, (3.0, 0.8, 0.0), "H"),
+             ("H2", "WAT", 2, (3.0, -0.8, 0.0), "H")]
+    atoms += [(name, "WAT", 2, (2.6 + 0.1 * i, 0.0, 0.0), "EP") for i, name in enumerate(sites)]
+    if form == "cif":
+        src = _cif(tmp_path / "in.cif", [("HETATM", n, r, i, xyz, el) for n, r, i, xyz, el in atoms])
+    else:
+        lines = [_line("HETATM", i, f" {n}" if len(n) < 4 else n, r, num, xyz, el)
+                 for i, (n, r, num, xyz, el) in enumerate(atoms, start=1)]
+        if form == "altloc":
+            lines[1:2] = _altloc_pair(lines[1])
+        src = tmp_path / "in.pdb"
+        src.write_text("".join(lines) + "END\n", encoding="utf-8")
+        if form == "blank":
+            _no_elements(src, lines)
+    out = tmp_path / "model.pdb"
+    result = extract_api([str(src)], "LIG", [str(out)], selection=selection)
+    assert _coordinate_names(out) == ["O1", "C1", "O", "H1", "H2"]
+    assert result["counts"] == [{"raw_atoms": 5, "kept_atoms": 5}]
+    assert capsys.readouterr().out.count("massless site(s)") == 1
+
+
+def _coordinate_names(path):
+    return [line[12:16].strip() for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith(("ATOM", "HETATM"))]
+
+
 # ---------------------------------------------------------------- reporting
 
 

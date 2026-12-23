@@ -317,6 +317,42 @@ def _coherent_altloc_records(
     return selected, removed
 
 
+def _in_sequence_order(records: list[AtomSiteRecord]) -> list[AtomSiteRecord]:
+    """Put polymer residues in label_seq_id order when the row order joins fewer peptide bonds.
+
+    mmCIF gives the order of atom_site rows no meaning, while the peptide neighbor of a
+    residue is looked up as the one before or after it.
+    """
+
+    from pdb2pocket.selection import PEPTIDE_BOND_MAX
+
+    residues: dict[tuple, list[AtomSiteRecord]] = {}
+    for record in records:
+        residues.setdefault(record.residue_key, []).append(record)
+    order = list(residues)
+    slots = [i for i, key in enumerate(order) if re.fullmatch(r"-?\d+", residues[key][0].label_seq_id)]
+    chains: dict[tuple[str, str], int] = {}
+
+    def rank(key: tuple) -> tuple[int, int]:
+        first = residues[key][0]
+        chain = chains.setdefault((first.chain_id, first.label_asym_id), len(chains))
+        return chain, int(first.label_seq_id)
+
+    def n_peptide_bonds(keys: Sequence[tuple]) -> int:
+        ends = [{r.atom_name: (r.x, r.y, r.z) for r in residues[key] if r.atom_name in ("C", "N")} for key in keys]
+        return sum(1 for a, b in zip(ends, ends[1:])
+                   if "C" in a and "N" in b and math.dist(a["C"], b["N"]) <= PEPTIDE_BOND_MAX)
+
+    rows = [order[i] for i in slots]
+    by_sequence = sorted(rows, key=rank)
+    # The count keeps the row order of files that repeat or restart label_seq_id along a chain.
+    if by_sequence == rows or n_peptide_bonds(by_sequence) <= n_peptide_bonds(rows):
+        return records
+    for i, key in zip(slots, by_sequence):
+        order[i] = key
+    return [record for key in order for record in residues[key]]
+
+
 def read_mmcif_atom_sites(path: Path | str) -> list[AtomSiteRecord]:
     """Read the first coordinate model from an mmCIF atom_site loop."""
 
@@ -418,7 +454,7 @@ def read_mmcif_atom_sites(path: Path | str) -> list[AtomSiteRecord]:
             path,
             removed,
         )
-    return records
+    return _in_sequence_order(records)
 
 
 _BASE36_UPPER = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -620,16 +656,16 @@ def read_pdb_atom_sites(
             )
     if not records:
         raise ValueError(f"No ATOM/HETATM records found in PDB file: {path}")
-    records, removed = _coherent_altloc_records(_number_residues(records, chain_breaks))
-    if removed:
+    if any(record.altloc for record in records):
         nonstandard = True
-        if warn_altloc:
-            logger.warning(
-                "PDB input %s contained alternate locations; retained one coherent "
-                "conformer per residue and removed %d atom record(s) during normalization.",
-                path,
-                removed,
-            )
+    records, removed = _coherent_altloc_records(_number_residues(records, chain_breaks))
+    if removed and warn_altloc:
+        logger.warning(
+            "PDB input %s contained alternate locations; retained one coherent "
+            "conformer per residue and removed %d atom record(s) during normalization.",
+            path,
+            removed,
+        )
     return records, nonstandard
 
 
@@ -1261,8 +1297,13 @@ def render_mmcif_frames(
     *,
     occupancy_frames: Optional[Sequence[np.ndarray]] = None,
     bfactor_frames: Optional[Sequence[np.ndarray]] = None,
+    formal_charge_frames: Optional[Sequence[Optional[Sequence[str]]]] = None,
 ) -> str:
-    """Render one or more coordinate frames with retained atom-site metadata."""
+    """Render one or more coordinate frames with retained atom-site metadata.
+
+    ``formal_charge_frames`` holds the formal charges of each frame (None: not known)
+    in place of those of the template.
+    """
 
     lines = ["data_pdb2reaction\n", "#\n", "loop_\n"]
     lines.extend(f"_atom_site.{column}\n" for column in _ATOM_SITE_COLUMNS)
@@ -1270,6 +1311,8 @@ def render_mmcif_frames(
         raise ValueError("occupancy_frames must contain one array per coordinate frame.")
     if bfactor_frames is not None and len(bfactor_frames) != len(frames):
         raise ValueError("bfactor_frames must contain one array per coordinate frame.")
+    if formal_charge_frames is not None and len(formal_charge_frames) != len(frames):
+        raise ValueError("formal_charge_frames must contain one entry per coordinate frame.")
     atom_id = 1
     for model_number, positions in enumerate(frames, start=1):
         array = np.asarray(positions, dtype=float)
@@ -1303,6 +1346,10 @@ def render_mmcif_frames(
                 raise ValueError(
                     f"B-factor frame {model_number} contains non-finite values."
                 )
+        if formal_charge_frames is None:
+            formal_charges = [record.formal_charge for record in template.records]
+        else:
+            formal_charges = formal_charge_frames[model_number - 1] or ["."] * template.natoms
         for atom_index, (record, xyz) in enumerate(zip(template.records, array)):
             occupancy = record.occupancy if occupancies is None else float(occupancies[atom_index])
             bfactor = record.bfactor if bfactors is None else float(bfactors[atom_index])
@@ -1330,7 +1377,7 @@ def render_mmcif_frames(
                 f"{float(xyz[2]):.6f}",
                 f"{occupancy:.2f}",
                 f"{bfactor:.2f}",
-                record.formal_charge or ".",
+                formal_charges[atom_index] or ".",
                 record.resseq,
                 record.resname,
                 record.chain_id or "_",
@@ -1350,6 +1397,7 @@ def write_mmcif_frames(
     *,
     occupancy_frames: Optional[Sequence[np.ndarray]] = None,
     bfactor_frames: Optional[Sequence[np.ndarray]] = None,
+    formal_charge_frames: Optional[Sequence[Optional[Sequence[str]]]] = None,
 ) -> None:
     """Write rendered mmCIF frames to *out_path*."""
 
@@ -1358,6 +1406,7 @@ def write_mmcif_frames(
         template,
         occupancy_frames=occupancy_frames,
         bfactor_frames=bfactor_frames,
+        formal_charge_frames=formal_charge_frames,
     )
     Path(out_path).write_text(rendered, encoding="utf-8")
 
@@ -1413,6 +1462,8 @@ def write_pdb_as_mmcif(
     pdb_path: Path | str,
     template: CoordinateTemplate,
     out_path: Path | str,
+    *,
+    formal_charge_frames: Optional[Sequence[Optional[Sequence[str]]]] = None,
 ) -> None:
     frames, occupancies, bfactors = _pdb_frame_data(pdb_path)
     write_mmcif_frames(
@@ -1421,6 +1472,7 @@ def write_pdb_as_mmcif(
         out_path,
         occupancy_frames=occupancies,
         bfactor_frames=bfactors,
+        formal_charge_frames=formal_charge_frames,
     )
 
 
@@ -1439,12 +1491,15 @@ def companion_cif_path(pdb_path: Path | str) -> Path:
 def register_output_template_and_write_cif(
     pdb_path: Path | str,
     template: Optional[CoordinateTemplate],
+    *,
+    formal_charge_frames: Optional[Sequence[Optional[Sequence[str]]]] = None,
 ) -> Optional[Path]:
     """Register an internal PDB output and write its public mmCIF companion.
 
     An output requested as ``.cif``/``.mmcif`` is rewritten as mmCIF in place (from
     the PDB records when no template is retained); only a separate companion file
-    is returned.  No other file is removed.
+    is returned.  No other file is removed.  ``formal_charge_frames`` gives each model
+    its own formal charges.
     """
 
     pdb_path = Path(pdb_path)
@@ -1466,9 +1521,13 @@ def register_output_template_and_write_cif(
             reason="mmCIF output",
         )
     try:
-        write_pdb_as_mmcif(pdb_path, template, out_cif)
+        write_pdb_as_mmcif(pdb_path, template, out_cif, formal_charge_frames=formal_charge_frames)
     except BaseException:
         unregister_coordinate_template(pdb_path)
         raise
+    if out_cif == pdb_path:
+        # The file now holds mmCIF; a registered path is read as PDB.
+        unregister_coordinate_template(pdb_path)
+        return None
     register_coordinate_template(pdb_path, template)
-    return out_cif if out_cif != pdb_path else None
+    return out_cif
