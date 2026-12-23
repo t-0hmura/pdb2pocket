@@ -1638,6 +1638,18 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], center_ids: Set[Tupl
             if "CA" in sk:
                 sk.remove("CA")
 
+    # A CA bonded to two kept carbons (CB1 and CB2 of AIB) stays: the caps of the two cut
+    # bonds would point at its position, 0.7 angstrom apart.
+    for fid, names in skip.items():
+        res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+        if "CA" not in names or "CA" not in res:
+            continue
+        bond_max = _BOUNDARY_BOND_SCALE * 2.0 * _COVALENT_RADII_ANG["C"]
+        n_kept = sum(1 for a in res if a.get_name() not in names and _normalized_element(a) == "C"
+                     and np.linalg.norm(a.get_coord() - res["CA"].get_coord()) <= bond_max)
+        if n_kept > 1:
+            names.discard("CA")
+
     _sync_hydrogens_with_parents(structure, skip)
     return skip
 
@@ -2310,7 +2322,7 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
     # ==== Compute link‑H definitions for each model and ensure identical targets/order ====
     linkdefs_per_struct: List[List[Tuple[Tuple[ResidueKey, str], Tuple[float, float, float]]]] = []
     for st, sel_fids, skip_map in zip(structs, selected_ids_per_struct, skip_maps_per_struct):
-        linkdefs = _compute_linkH_defs(st, sel_fids, skip_map)
+        linkdefs = _compute_linkH_defs(st, sel_fids, skip_map) if args.add_linkh else []
         linkdefs_per_struct.append(linkdefs)
     ref_targets = [ld[0] for ld in linkdefs_per_struct[0]]
     for i in range(1, len(linkdefs_per_struct)):

@@ -127,6 +127,30 @@ def test_kept_carbon_bonded_to_a_removed_atom_gets_a_cap_hydrogen(tmp_path, buil
     assert result["n_link_hydrogens"] == n_caps
 
 
+@pytest.mark.parametrize("options", [{}, {"selection": "radius", "radius": 3.2, "exclude_backbone": True}],
+                         ids=["rule", "radius"])
+@pytest.mark.parametrize("n_inputs", [1, 2])
+def test_aib_keeps_the_ca_between_its_two_methyl_carbons(tmp_path, options, n_inputs):
+    model, result = _run(tmp_path, _aib()[0], "LIG", n_inputs=n_inputs, **options)
+    assert {a for a in model[("AIB", 2)] if not a.startswith("H")} == {"CA", "CB1", "CB2"}
+    text = (tmp_path / "model.pdb").read_text(encoding="utf-8").split("ENDMDL")[0]
+    caps = [np.array([float(line[k:k + 8]) for k in (30, 38, 46)])
+            for line in text.splitlines() if line[17:20] == "LKH"]
+    assert len(caps) == result["n_link_hydrogens"] == 2
+    assert np.linalg.norm(caps[0] - caps[1]) > 1.5
+
+
+def test_frames_with_different_cut_bonds_are_written_without_caps(tmp_path):
+    paths = [str(_write(tmp_path / f"{i}.pdb", [_lig((0.0, 0.0, 0.0)),
+                                                ["HETATM", "S1", "FRA", 2, np.array([x, 0.0, 0.0]), "S"]]))
+             for i, x in enumerate((1.82, 2.20))]
+    options = dict(selection="radius", radius=0.0)
+    result = extract_api(paths, "LIG", [str(tmp_path / "model.pdb")], add_linkh=False, **options)
+    assert result["n_link_hydrogens"] == 0 and [c["kept_atoms"] for c in result["counts"]] == [1, 1]
+    with pytest.raises(RuntimeError, match="link-H targets/order differ"):
+        extract_api(paths, "LIG", [str(tmp_path / "model.pdb")], **options)
+
+
 def test_d_proline_keeps_its_ring_and_brings_the_residue_before_it(tmp_path):
     rows = _rows(rename={4: "DPR"}, keep={2, 3, 4, 5, 6})
     rows.append(_lig(_beyond(_xyz(rows, 4, "CG"), _xyz(rows, 4, "CA"), 3.0)))
