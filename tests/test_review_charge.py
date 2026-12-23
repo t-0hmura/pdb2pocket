@@ -311,6 +311,31 @@ def test_charmm_terminal_names_give_the_amber_model(tmp_path, selection, center)
     assert _coords(tmp_path / "out_c.pdb") == _coords(tmp_path / "out_a.pdb")
 
 
+@pytest.mark.parametrize("selection", ["rule", "radius"])
+@pytest.mark.parametrize("center", ["A:1,A:14", "A:1"])
+def test_openmm_n_terminal_hydrogen_names_give_the_amber_model(tmp_path, selection, center):
+    # OpenMM and PDBFixer name the three hydrogens of NH3+ H, H2 and H3.
+    amber = _summary(_write_pdb(tmp_path / "a.pdb", _rows()), center, tmp_path, "a", selection=selection)
+    openmm = _summary(_write_pdb(tmp_path / "o.pdb", _rows(atom_rename={(1, "H1"): "H"})), center, tmp_path, "o",
+                      selection=selection)
+    assert openmm["total_charge"] == amber["total_charge"]
+    assert (("MET", 1, 1) in openmm["terminal_corrections"]) == (("MET", 1, 1) in amber["terminal_corrections"])
+    assert _coords(tmp_path / "out_o.pdb") == _coords(tmp_path / "out_a.pdb")
+
+
+@pytest.mark.parametrize("selection", ["rule", "radius"])
+@pytest.mark.parametrize("n_inputs", [1, 2])
+def test_a_residue_without_atoms_in_the_model_carries_no_charge(tmp_path, selection, n_inputs):
+    # GLU 12 has main-chain atoms only (unresolved side chain); truncation removes them all.
+    rows = [r for r in _rows() if r[4] != 12 or r[1] in {"N", "CA", "C", "O"}]
+    rows += _het("LIG", 200, [("C1", "C", (60.0, 60.0, 60.0))])
+    paths = [_write_pdb(tmp_path / f"{i}.pdb", rows) for i in range(n_inputs)]
+    out = tmp_path / "model.pdb"
+    result = extract_api(paths, "LIG", [str(out)], selected_resn="A:12", selection=selection)
+    assert set(_residues(out)) == {("LIG", 200)}
+    assert result["charge_summary"]["total_charge"] == 0.0
+
+
 _HIS = [("N", "N", (0.0, 1.4, 0.0)), ("H", "H", (-0.9, 1.8, 0.0)), ("CA", "C", (0.0, 0.0, 0.0)),
         ("HA", "H", (-0.5, -0.4, -0.9)), ("CB", "C", (1.5, -0.4, 0.0)), ("CG", "C", (2.0, -1.8, 0.0)),
         ("ND1", "N", (1.3, -2.9, 0.0)), ("HD1", "H", (0.3, -2.9, 0.0)), ("CD2", "C", (3.3, -2.2, 0.0)),
@@ -326,7 +351,7 @@ def test_his_with_h_on_both_ring_n_warns_and_counts_by_name(tmp_path, monkeypatc
     rows = [("ATOM", n, "HIS", "A", 50, "", xyz, el, "") for n, el, xyz in _HIS]
     summary = _summary(_write_pdb(tmp_path / "h.pdb", rows), "A:50", tmp_path, "h")
     assert summary["total_charge"] == 0.0
-    assert any("A:50 HIS" in w and "HD1 and HE2" in w and "HIP" in w for w in warnings)
+    assert warnings == ["[extract] A:50 HIS has HD1 and HE2; counted 0 by its name (HIP counts +1)."]
 
 
 def test_d_his_with_h_on_both_ring_n_warns(tmp_path, monkeypatch):
@@ -336,7 +361,8 @@ def test_d_his_with_h_on_both_ring_n_warns(tmp_path, monkeypatch):
     rows = [("ATOM", n, "DHI", "A", 50, "", xyz, el, "") for n, el, xyz in _HIS]
     path = _write_pdb(tmp_path / "h.pdb", rows)
     assert _summary(path, "A:50", tmp_path, "h")["total_charge"] == 0.0
-    assert any("A:50 DHI" in w and "--modified-residue 'DHI:1'" in w for w in warnings)
+    assert warnings == ["[extract] A:50 DHI has HD1 and HE2; counted 0 by its name "
+                        "(--modified-residue 'DHI:1' counts +1)."]
     warnings.clear()
     assert _summary(path, "A:50", tmp_path, "m", modified_residue="DHI:1")["total_charge"] == 1.0
     assert not any("HD1 and HE2" in w for w in warnings)

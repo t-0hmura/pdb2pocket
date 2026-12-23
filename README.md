@@ -60,7 +60,7 @@ One list can mix these forms, for example `'SAM,A:123'`. A token that is both a 
 
 ## Charge
 
-Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions their formal charge, and every other residue 0 unless `-l` sets it. `-l -2` spreads a total charge over the residues that are neither amino acids nor ions (over the centers among them when there are any); `-l 'GPP:-3,SAM:1'` sets each residue name. `--modified-residue 'SEP:-2,HD1'` treats the named residues as amino acids, with the given charge or 0. A residue named HIS, HID or HIE with H on both ring N (HD1 and HE2) counts 0 by its name, with a warning; name it HIP to count +1. The charge is summed on the first input.
+Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions their formal charge, and every other residue 0 unless `-l` sets it. `-l -2` spreads a total charge over the residues that are neither amino acids nor ions (over the centers among them when there are any); `-l 'GPP:-3,SAM:1'` sets each residue name. `--modified-residue 'SEP:-2,HD1'` treats the named residues as amino acids, with the given charge or 0. A residue named HIS, HID, HIE or DHI with H on both ring N (HD1 and HE2) counts 0 by its name, with a warning; HIP counts +1, and `--modified-residue 'DHI:1'` counts DHI as +1. The charge is summed on the first input.
 
 ## Options
 

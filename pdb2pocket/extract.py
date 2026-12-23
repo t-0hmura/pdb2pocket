@@ -1094,6 +1094,14 @@ def _report_emptied_forced(structure, forced_ids: Set[Tuple], center_ids: Set[Tu
         )
 
 
+def _ids_with_kept_atoms(structure, selected_ids: Set[Tuple], skip_map: Dict[Tuple, Set[str]]) -> Set[Tuple]:
+    """Selected residues that keep an atom; one without atoms in the model carries no charge."""
+    return {
+        fid for fid in selected_ids
+        if any(a.get_name() not in skip_map.get(fid, set()) for a in structure[fid[1]][fid[2]].child_dict[fid[3]])
+    }
+
+
 def _template_or_none_if_empty(template, warn: bool = True):
     """No mmCIF companion for a model without atoms (it has no coordinates to write)."""
     if template is not None and not template.records:
@@ -2372,7 +2380,7 @@ def extract_multi(args: argparse.Namespace, api=False, *, amino_acids: Mapping[s
     # ==== Charge summary (first model only) ====
     charge_summary = compute_charge_summary(
         structs[0],
-        selected_ids_per_struct[0],
+        _ids_with_kept_atoms(structs[0], selected_ids_per_struct[0], skip_maps_per_struct[0]),
         substrate_idsets_per_struct[0],
         getattr(args, "ligand_charge", None),
         keep_ncap_ids=_keys_to_fids(structs[0], keep_ncap_union),
@@ -2679,7 +2687,8 @@ def extract(args: argparse.Namespace, api=False) -> Dict[str, Any]:
 
         # Charge summary (single model)
         charge_summary = compute_charge_summary(
-            complex_struct, selected_ids, substrate_ids, getattr(args, "ligand_charge", None),
+            complex_struct, _ids_with_kept_atoms(complex_struct, selected_ids, skip_map),
+            substrate_ids, getattr(args, "ligand_charge", None),
             keep_ncap_ids=keep_ncap_ids,
             keep_ccap_ids=keep_ccap_ids,
             neutral_ids=neutral_ids,

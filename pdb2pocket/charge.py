@@ -91,9 +91,10 @@ def _residue_name(res) -> str:
 
 
 def _has_n_terminal_hydrogens(resname: str, atom_names: Set[str]) -> bool:
-    """NH3+ has H1-H3 (CHARMM: HT1-HT3); the PRO/HYP/DPR ring NH2+ has two of them
-    (Amber: H2, H3; CHARMM: HN1, HN2)."""
-    count = max(len({"H1", "H2", "H3"} & atom_names), len({"HT1", "HT2", "HT3"} & atom_names))
+    """NH3+ has H1-H3 (CHARMM: HT1-HT3; OpenMM and PDBFixer: H, H2, H3); the PRO/HYP/DPR
+    ring NH2+ has two of them (Amber: H2, H3; CHARMM: HN1, HN2)."""
+    count = max(len(names & atom_names) for names in (
+        {"H1", "H2", "H3"}, {"HT1", "HT2", "HT3"}, {"H", "H2", "H3"}))
     if resname in {"PRO", "HYP", "DPR"}:
         return max(count, len({"HN1", "HN2"} & atom_names)) >= 2
     return count == 3
@@ -269,18 +270,16 @@ def compute_charge_summary(structure,
             elif (rn in {"HIS", "HID", "HIE", "DHI"} and q == 0 and fid not in neutral_ids
                     and {"HD1", "HE2"} <= {a.get_name() for a in res}):
                 _echo_warning(
-                    "[extract] %s has H on both ring N (HD1 and HE2) but counts 0 by its "
-                    "name %s; %s",
-                    _fmt_fid(structure, fid), residue_auth_identity(res)[3],
-                    "use --modified-residue 'DHI:1' to count +1." if rn == "DHI"
-                    else "name it HIP to count +1.")
+                    "[extract] %s has HD1 and HE2; counted 0 by its name (%s counts +1).",
+                    _fmt_fid(structure, fid),
+                    "--modified-residue 'DHI:1'" if rn == "DHI" else "HIP")
             # Terminal-cap charge: a residue at a true chain terminus whose
             # terminal cap is KEPT (keep_ncap_ids / keep_ccap_ids from the
             # truncation logic) carries an ionized-terminus formal charge that
             # the internal amino_acids value omits. Mirror the cap atoms the
             # truncation preserves (N-cap N/H*; C-cap C/O/OXT):
             #   C-terminus carboxylate (COO-, has OXT or OT2) -> -1
-            #   N-terminus ammonium    (NH3+, has H1-H3 or HT1-HT3;
+            #   N-terminus ammonium    (NH3+, has H1-H3, HT1-HT3 or H, H2, H3;
             #                           PRO/HYP/DPR NH2+, two) -> +1
             # TER-break caps have neither OXT nor NH3+ Hs, so they stay neutral.
             if keep_ccap_ids or keep_ncap_ids:
