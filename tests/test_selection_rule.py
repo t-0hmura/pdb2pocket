@@ -535,21 +535,27 @@ def test_proline_brought_for_a_proline_brings_its_own_n_side_neighbor(tmp_path):
     assert result["uncapped_boundaries"] == []
 
 
-def test_water_on_a_metal_center_is_first_sphere(tmp_path):
+@pytest.mark.parametrize(("metal", "distance", "coordinates"), [
+    ("ZN", 2.1, True), ("ZN", 2.9, False), ("PB", 2.9, True), ("PB", 3.1, False),
+    ("K", 3.1, True), ("K", 3.3, False), ("CS", 3.4, True), ("CS", 3.6, False),
+])
+def test_water_on_a_metal_center_is_first_sphere(tmp_path, metal, distance, coordinates):
     from Bio import PDB
     from pdb2pocket.selection import classify_residues
 
-    rows = [("HETATM", "ZN", "ZN", 200, (0.0, 0.0, 0.0)), ("HETATM", "O", "HOH", 301, (2.1, 0.0, 0.0))]
+    rows = [("HETATM", metal, metal, 200, (0.0, 0.0, 0.0)), ("HETATM", "O", "HOH", 301, (distance, 0.0, 0.0))]
     path = tmp_path / "in.pdb"
-    path.write_text("".join(_atom_line(rec, i, name, resname, resseq, xyz, "ZN" if name == "ZN" else "O")
+    path.write_text("".join(_atom_line(rec, i, name, resname, resseq, xyz, metal if name == metal else "O")
                             for i, (rec, name, resname, resseq, xyz) in enumerate(rows, start=1))
                     + "END\n", encoding="utf-8")
     structure = PDB.PDBParser(QUIET=True).get_structure("s", str(path))
     residues = {r.get_resname(): r for r in structure.get_residues()}
-    units, _ = classify_residues(structure, [residues["ZN"]], True)
+    units, _ = classify_residues(structure, [residues[metal]], True)
 
-    water = units[residues["HOH"].get_full_id()]
-    assert (water.sphere, water.polar) == (1, True)
+    water = units.get(residues["HOH"].get_full_id())
+    assert (water is not None) == coordinates
+    if coordinates:
+        assert (water.sphere, water.polar) == (1, True)
 
 
 # A center carbon 3.3 Å from the ACE 1 methyl (built on MET 1 CA) and 4.8 Å from every other heavy atom.

@@ -29,6 +29,9 @@ WATER_CUTOFF = 3.2          # Å, water O to center N/O
 HBOND_CUTOFF = 3.2          # Å, N/O/S to N/O
 SALT_BRIDGE_CUTOFF = 4.0    # Å, charged N/O to charged N/O of opposite sign
 METAL_COORD_CUTOFF = 2.8    # Å, N/O/S to a metal ion
+# Å, metals with longer bonds: chosen from the N/O/S counts around these metals in PDB
+# structures; mean metal-water distances are 2.5-3.1 Å (Persson 2022, 10.3390/liquids2030014).
+LARGE_METAL_CUTOFFS = {"SR": 3.0, "PB": 3.0, "K": 3.2, "BA": 3.2, "RA": 3.2, "RB": 3.5, "CS": 3.5, "TL": 3.5}
 
 # Charged groups for salt bridges: amino acids with a nonzero charge in the residue
 # table whose charged atoms carry standard names (wwPDB CCD / Amber).
@@ -182,6 +185,14 @@ def _is_metal(res: PDB.Residue.Residue) -> bool:
     return name in ION and ION[name] > 0 and name not in _NOT_METAL
 
 
+def _near_metals(ns: NeighborSearch, metals: Sequence[PDB.Atom.Atom]) -> List[PDB.Atom.Atom]:
+    """Atoms of ``ns`` within the coordination distance of a metal."""
+    groups: Dict[float, List[PDB.Atom.Atom]] = {}
+    for atom in metals:
+        groups.setdefault(LARGE_METAL_CUTOFFS.get(_element(atom), METAL_COORD_CUTOFF), []).append(atom)
+    return [a for cutoff, group in groups.items() for a in _within(ns, group, cutoff)]
+
+
 def _min_distance(atoms: Sequence[PDB.Atom.Atom], ref_xyz: np.ndarray) -> float:
     if not atoms or ref_xyz.size == 0:
         return float("inf")
@@ -253,14 +264,13 @@ def classify_residues(
     def contacts(res, partner_np: Sequence[PDB.Atom.Atom],
                  partner_metals: Sequence[PDB.Atom.Atom]) -> bool:
         """Polar contact of the atoms the residue keeps (an amino acid without its main
-        chain): an N/O/S within 3.2 Å of a partner N/O or within 2.8 Å of a partner metal."""
+        chain): an N/O/S within 3.2 Å of a partner N/O or coordinating a partner metal."""
         nos = _polar(side_atoms(res), ("N", "O", "S"))
         if partner_np:
             if _within(NeighborSearch(list(partner_np)), nos, HBOND_CUTOFF):
                 return True
-        if partner_metals:
-            ns_m = NeighborSearch(list(partner_metals))
-            if _within(ns_m, nos, METAL_COORD_CUTOFF):
+        if partner_metals and nos:
+            if _near_metals(NeighborSearch(list(nos)), partner_metals):
                 return True
         return False
 
@@ -358,11 +368,11 @@ def classify_residues(
             units[fid] = Unit(sphere=1, polar=False, distance=distance(res), reason="shell",
                               charged=_is_chargeable(res, amino_acids))
 
-    # First sphere: waters whose O is within 3.2 Å of a center N/O or within 2.8 Å of a
+    # First sphere: waters whose O is within 3.2 Å of a center N/O or coordinates a
     # center metal.
     if include_h2o:
         for atom in (_within(ns, center_np, WATER_CUTOFF)
-                     + _within(ns, center_metals, METAL_COORD_CUTOFF)):
+                     + _near_metals(ns, center_metals)):
             res = atom.get_parent()
             fid = res.get_full_id()
             if is_water(res) and _element(atom) == "O" and fid not in center_ids:
@@ -404,7 +414,7 @@ def classify_residues(
         res = structure[fid[1]][fid[2]].child_dict[fid[3]]
         if _is_metal(res):
             metals.extend(res)
-    for atom in _within(ns, metals, METAL_COORD_CUTOFF):
+    for atom in _near_metals(ns, metals):
         if _element(atom) not in ("N", "O", "S"):
             continue
         res = atom.get_parent()
@@ -421,14 +431,13 @@ def classify_residues(
 
     # First sphere: peptide units of the main chain that touches the centers.
     center_np_ns = NeighborSearch(list(center_np)) if center_np else None
-    center_metal_ns = NeighborSearch(list(center_metals)) if center_metals else None
     for atom in touching:
         unit = peptide_of(atom)
         if unit is None:
             continue
         nos = _polar(peptide_atoms(unit), ("N", "O", "S"))
         polar = bool((center_np_ns and _within(center_np_ns, nos, HBOND_CUTOFF))
-                     or (center_metal_ns and _within(center_metal_ns, nos, METAL_COORD_CUTOFF)))
+                     or (nos and _near_metals(NeighborSearch(list(nos)), center_metals)))
         add_peptide(unit, 1, polar, "main chain")
 
     # Second sphere: hydrogen-bond partners (N/O/S within 3.2 Å) of the N/O of the centers
