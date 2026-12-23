@@ -340,6 +340,7 @@ def test_four_character_ligand_names_give_organic_elements():
     assert guess_element("CL12", "LIG", True) == "Cl"
     assert guess_element("FE  ", "LIG", True) == "Fe"
     assert guess_element(" CA ", "CA", True) == "Ca"
+    assert guess_element("1HG2", "ILE", False) == guess_element("1HE2", "GLN", False) == "H"
 
 
 def test_unreadable_atom_names_get_an_element_or_a_warning(tmp_path, capsys):
@@ -427,6 +428,12 @@ def test_frames_that_swap_atoms_with_long_names_are_rejected(tmp_path):
         extract_api([a, b], "LIG", [str(tmp_path / "model.cif")])
     same = _frame_cif(tmp_path / "c.cif", [("CARB1", "C", 0.1), ("CARB2", "C", 1.6)])
     assert extract_api([a, same], "LIG", [str(tmp_path / "model.cif")])["counts"][1]["kept_atoms"] == 2
+    # A PDB input holds only four characters of a name.
+    pdb = tmp_path / "d.pdb"
+    pdb.write_text(_line("HETATM", 1, "CARB", "LIG", 1, (0.1, 0.0, 0.0), "C", chain="B")
+                   + _line("HETATM", 2, "CARC", "LIG", 1, (1.6, 0.0, 0.0), "C", chain="B") + "END\n", encoding="utf-8")
+    long = _frame_cif(tmp_path / "e.cif", [("CARB1", "C", 0.1), ("CARC1", "C", 1.6)])
+    assert extract_api([long, str(pdb)], "LIG", [str(tmp_path / "model.pdb")])["counts"][1]["kept_atoms"] == 2
 
 
 @pytest.mark.parametrize("name", ["model.pdb", "model.cif"])
