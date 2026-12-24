@@ -581,6 +581,10 @@ def test_ent_files_and_other_encodings_are_read_like_pdb(tmp_path):
     for path in (src, ent):
         extract_api([str(path)], "LIG", [str(tmp_path / f"{path.suffix[1:]}_model.pdb")])
     assert (tmp_path / "ent_model.pdb").read_text() == (tmp_path / "pdb_model.pdb").read_text()
+    center = tmp_path / "ligand.ent"
+    center.write_text("".join(line for line in src.read_text().splitlines(True) if " LIG " in line))
+    extract_api([str(src)], str(center), [str(tmp_path / "center_model.pdb")])
+    assert (tmp_path / "center_model.pdb").read_text() == (tmp_path / "pdb_model.pdb").read_text()
 
 
 def test_labels_use_the_input_chain_and_numbers_for_mmcif(tmp_path, capsys):
@@ -630,9 +634,11 @@ def test_path_shortening_keeps_sibling_directories(tmp_path, capsys):
 # ---------------------------------------------------------------- CLI
 
 
-def test_api_warnings_print_after_a_silent_cli_run(tmp_path, capsys):
+@pytest.mark.parametrize("args, code", [([], 0), (["--help"], 0), (["--version"], 0), (["--no-such-option"], 2)])
+def test_api_warnings_print_after_a_silent_cli_run(tmp_path, capsys, args, code):
     src = _peptide_lig(tmp_path / "in.pdb")
-    assert CliRunner().invoke(cli, ["-i", str(src), "-c", "LIG", "-o", str(tmp_path / "a.pdb"), "-v", "0"]).exit_code == 0
+    silent = ["-v", "0", *args, "-i", str(src), "-c", "LIG", "-o", str(tmp_path / "a.pdb")]
+    assert CliRunner().invoke(cli, silent).exit_code == code
     extract_api([str(src)], "LIG", [str(tmp_path / "b.pdb")])
     assert "LIG: charge not set with -l" in capsys.readouterr().err
 

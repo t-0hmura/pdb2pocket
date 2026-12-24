@@ -66,6 +66,8 @@ from pdb2pocket.utils import _echo_info, log_charge_summary, lossless_int
 __all__ = ["extract", "extract_api"]
 
 
+_STRUCTURE_SUFFIXES = frozenset({".pdb", ".ent"}) | CIF_SUFFIXES
+
 # CHARMM names the terminal atoms HT1-HT3 (HN1, HN2 on PRO) and OT1, OT2.
 N_TERMINAL_H: Set[str] = {"H1", "H2", "H3", "HT1", "HT2", "HT3", "HN1", "HN2"}
 C_TERMINAL_O: Set[str] = {"OXT", "OT1", "OT2"}
@@ -728,7 +730,7 @@ def resolve_substrate_residues(complex_struct, center_spec: str) -> List[PDB.Res
     """
     Determine substrate residues from a PDB/mmCIF path, ID list, or name selector.
     """
-    if Path(center_spec).suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+    if Path(center_spec).suffix.lower() in _STRUCTURE_SUFFIXES:
         substrate_struct = load_structure(center_spec, "substrate")
         return find_substrate_residues(complex_struct, substrate_struct)
     tokens = [t.strip() for t in re.split(r"[,\s]+", center_spec or "") if t.strip()]
@@ -1830,7 +1832,7 @@ def _substrate_residues_for_structs(structs: List[PDB.Structure.Structure],
     * If `center_spec` is a residue‑name list: apply to all structures; names may match multiple residues
       (all included; WARNING logged per structure).
     """
-    if Path(center_spec).suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+    if Path(center_spec).suffix.lower() in _STRUCTURE_SUFFIXES:
         sub_first = resolve_substrate_residues(structs[0], center_spec)
         selected_keys = [_residue_key_from_res(res) for res in sub_first]
         out: List[List[PDB.Residue.Residue]] = []
@@ -2019,11 +2021,11 @@ def _compute_linkH_defs(structure,
 def _guard_extract_output_paths(args) -> None:
     sources = [Path(path) for path in args.complex_pdb]
     center = Path(args.substrate_pdb)
-    if center.suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+    if center.suffix.lower() in _STRUCTURE_SUFFIXES:
         sources.append(center)
     if getattr(args, "selected_resn", None):
         selected = Path(args.selected_resn)
-        if selected.suffix.lower() in ({".pdb"} | set(CIF_SUFFIXES)):
+        if selected.suffix.lower() in _STRUCTURE_SUFFIXES:
             sources.append(selected)
 
     outputs = args.output_pdb[:1] if len(args.complex_pdb) == 1 else args.output_pdb

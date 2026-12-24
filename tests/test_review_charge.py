@@ -388,6 +388,8 @@ def _charge_warnings(monkeypatch):
     ({"extra": [("1HG", "H", (3.5, 0.0, 1.4))]}, False),
     ({"resname": "CYM"}, False),
     ({"shift": 1.0}, False),                           # 3.3 angstrom from the metal
+    ({"shift": 0.6}, False),                           # 2.9 angstrom: a bond to Pb, not to Zn
+    ({"shift": 0.6, "metal": ("PB", "PB", "PB")}, True),
     ({"no_h": True}, False),                           # a structure without hydrogens
 ])
 def test_cys_without_hg_on_a_metal_warns_and_counts_by_name(tmp_path, monkeypatch, change, warned):

@@ -527,7 +527,12 @@ class ExtractCommand(click.Command):
         )
         args = normalized[1:]
         ctx.meta["pdb2pocket.cli.raw_args"] = tuple(args)
-        result = super().parse_args(ctx, args)
+        try:
+            result = super().parse_args(ctx, args)
+        except BaseException:  # --help, --version or a wrong option: no invoke() follows
+            set_console_gating(False)
+            set_base_dir(None)
+            raise
         # A help request must render in full.
         if any(a in ("-h", "--help", "--version", "--help-advanced") for a in args):
             set_console_gating(False)

@@ -24,9 +24,9 @@ from pdb2pocket.residue_data import (
     TERMINAL_RESNAME_BASE,
     WATER_RES,
 )
+from pdb2pocket.selection import LARGE_METAL_CUTOFFS, METAL_COORD_CUTOFF
 from pdb2pocket.structure_formats import residue_auth_identity
 
-_METAL_SG_CUTOFF = 2.8  # Å, SG to a metal that it coordinates
 _NOT_METAL_ELEMENTS = frozenset({
     "", "X", "H", "D", "HE", "B", "C", "N", "O", "F", "NE", "SI", "P", "S", "CL", "AR",
     "AS", "SE", "BR", "KR", "TE", "I", "XE", "AT", "RN",
@@ -114,8 +114,11 @@ def _is_metal_bound_thiolate(structure, fid: Tuple) -> bool:
     if "SG" not in res or not hydrogens or any(name.lstrip("0123456789").startswith(("HG", "DG")) for name in hydrogens):
         return False
     sg = res["SG"]
-    return any(str(a.element or "").strip().upper() not in _NOT_METAL_ELEMENTS and a - sg <= _METAL_SG_CUTOFF
-               for a in structure[fid[1]].get_atoms())
+    for atom in structure[fid[1]].get_atoms():
+        element = str(atom.element or "").strip().upper()
+        if element not in _NOT_METAL_ELEMENTS and atom - sg <= LARGE_METAL_CUTOFFS.get(element, METAL_COORD_CUTOFF):
+            return True
+    return False
 
 
 # ---- helper for parsing --ligand-charge (number or 'RES:Q' mapping) ----
