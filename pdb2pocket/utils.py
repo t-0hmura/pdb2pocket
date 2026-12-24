@@ -217,7 +217,6 @@ class PreparedInputStructure:
 
 def prepare_input_structure(path: Path) -> PreparedInputStructure:
     path = Path(path)
-    suffix = path.suffix.lower()
     registered_template = coordinate_template_for(path)
     if registered_template is not None:
         return PreparedInputStructure(
@@ -226,7 +225,7 @@ def prepare_input_structure(path: Path) -> PreparedInputStructure:
             original_path=registered_template.source_path,
             structure_template=registered_template,
         )
-    if is_cif_path(path) or (suffix == ".pdb" and pdb_requires_normalization(path)):
+    if is_cif_path(path) or pdb_requires_normalization(path):
         internal, structure_template, tmp_dir = normalize_structure_to_pdb(path)
         return PreparedInputStructure(
             source_path=internal,

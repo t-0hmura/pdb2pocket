@@ -385,6 +385,7 @@ def _charge_warnings(monkeypatch):
     ({}, True),                                        # thiolate on a zinc ion
     ({"metal": ("HEM", "FE", "FE")}, True),            # on a heme Fe
     ({"extra": [("HG", "H", (3.5, 0.0, 1.4))]}, False),  # thiol
+    ({"extra": [("1HG", "H", (3.5, 0.0, 1.4))]}, False),
     ({"resname": "CYM"}, False),
     ({"shift": 1.0}, False),                           # 3.3 angstrom from the metal
     ({"no_h": True}, False),                           # a structure without hydrogens
@@ -400,6 +401,19 @@ def test_cys_without_hg_on_a_metal_warns_and_counts_by_name(tmp_path, monkeypatc
     assert summary["protein_charge"] == (-1.0 if resname == "CYM" else 0.0)
     message = "[extract] A:50 CYS has no HG and binds a metal; counted 0 by its name (CYM counts -1)."
     assert (message in warnings) is warned
+
+
+def test_ace_with_methyl_hydrogens_named_like_an_n_terminus_is_neutral(tmp_path):
+    first = _rows(max_resseq=1)
+    n = _xyz(first, 1, "N")
+    cap = [("CH3", "C", (-1.5, 0.6, 0.0)), ("C", "C", (-1.33, 0.0, 0.0)), ("O", "O", (-1.7, -1.1, 0.0)),
+           ("H1", "H", (-2.5, 0.3, 0.0)), ("H2", "H", (-1.4, 1.2, 0.9)), ("H3", "H", (-1.4, 1.2, -0.9))]
+    rows = [("ATOM", name, "ACE", "A", 0, "", tuple(a + b for a, b in zip(n, xyz)), el, "") for name, el, xyz in cap]
+    rows += _rows(max_resseq=3)
+    path = _write_pdb(tmp_path / "ace.pdb", rows)
+    for selection in ({}, {"selection": "radius", "radius": 0.0}):
+        summary = _summary(path, "A:0,A:1", tmp_path, "ace", **selection)
+        assert not [c for c in summary["terminal_corrections"] if c[0] == "ACE"], selection
 
 
 @pytest.mark.parametrize("ligand_charge, unset", [

@@ -16,6 +16,7 @@ import click
 from pdb2pocket.output import echo
 from pdb2pocket.residue_data import (
     AMINO_ACIDS,
+    CAP_RESNAMES,
     C_TERMINAL_RESNAMES,
     ION,
     N_TERMINAL_RESNAMES,
@@ -110,7 +111,7 @@ def _is_metal_bound_thiolate(structure, fid: Tuple) -> bool:
     """A residue written with hydrogens but no HG whose SG coordinates a metal (ion, heme, cluster)."""
     res = structure[fid[1]][fid[2]].child_dict[fid[3]]
     hydrogens = {a.get_name() for a in res if str(a.element or "").strip().upper() in {"H", "D"}}
-    if "SG" not in res or not hydrogens or any(name.startswith(("HG", "DG")) for name in hydrogens):
+    if "SG" not in res or not hydrogens or any(name.lstrip("0123456789").startswith(("HG", "DG")) for name in hydrogens):
         return False
     sg = res["SG"]
     return any(str(a.element or "").strip().upper() not in _NOT_METAL_ELEMENTS and a - sg <= _METAL_SG_CUTOFF
@@ -303,7 +304,8 @@ def compute_charge_summary(structure,
             #   N-terminus ammonium    (NH3+, has H1-H3, HT1-HT3 or H, H2, H3;
             #                           PRO/HYP/DPR NH2+, two) -> +1
             # TER-break caps have neither OXT nor NH3+ Hs, so they stay neutral.
-            if keep_ccap_ids or keep_ncap_ids:
+            # ACE, NME and NHE are neutral; the methyl H of ACE can be named H1-H3.
+            if (keep_ccap_ids or keep_ncap_ids) and rn not in CAP_RESNAMES:
                 atom_names = {a.get_name() for a in res}
                 if fid in keep_ccap_ids and atom_names & {"OXT", "OT2"} \
                         and rn not in C_TERMINAL_RESNAMES:

@@ -501,6 +501,14 @@ class ExtractCommand(click.Command):
             frozenset(bool_single_flag_options),
         )
 
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        finally:
+            # Calls to extract_api in the same process print in full again.
+            set_console_gating(False)
+            set_base_dir(None)
+
     def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
         # Each invocation starts with the console gate OFF; the eager -v
         # callback turns it back ON during super().parse_args() below.

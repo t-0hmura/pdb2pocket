@@ -560,6 +560,29 @@ def _coordinate_names(path):
 # ---------------------------------------------------------------- reporting
 
 
+def test_mmcif_frames_with_one_row_order_are_read_in_one_order(tmp_path):
+    # Residues 2, 1, 3 in both files; the C-N distance is a peptide bond only in the first.
+    paths = []
+    for tag, shift in (("a", 0.0), ("b", 1.07)):
+        rows = [("ATOM", "N", "ALA", 2, (1.33 + shift, 0.0, 0.0), "N", "A"),
+                ("ATOM", "CA", "ALA", 2, (2.1 + shift, 1.2, 0.0), "C", "A"),
+                ("ATOM", "CA", "ALA", 1, (-0.8, 1.2, 0.0), "C", "A"),
+                ("ATOM", "C", "ALA", 1, (0.0, 0.0, 0.0), "C", "A"),
+                ("ATOM", "CA", "ALA", 3, (9.0, 9.0, 9.0), "C", "A")]
+        paths.append(str(_cif(tmp_path / f"{tag}.cif", rows)))
+    result = extract_api(paths, "A:1,A:2,A:3", [str(tmp_path / "m.pdb")], radius=0.0, selection="radius", add_linkh=False)
+    assert len(result["counts"]) == 2
+
+
+def test_ent_files_and_other_encodings_are_read_like_pdb(tmp_path):
+    src = _peptide_lig(tmp_path / "in.pdb")
+    ent = tmp_path / "in.ent"
+    ent.write_bytes(b"REMARK 1 C:\\\x91\xe5\x91\xba\n" + src.read_bytes())
+    for path in (src, ent):
+        extract_api([str(path)], "LIG", [str(tmp_path / f"{path.suffix[1:]}_model.pdb")])
+    assert (tmp_path / "ent_model.pdb").read_text() == (tmp_path / "pdb_model.pdb").read_text()
+
+
 def test_labels_use_the_input_chain_and_numbers_for_mmcif(tmp_path, capsys):
     # The kept atom is N, so the cut stays uncapped and is reported (a kept C would get a cap H).
     src = _cif(tmp_path / "in.cif", [("HETATM", "N1", "ONE", 500, (0.0, 0.0, 0.0), "N", "B"),
@@ -605,6 +628,13 @@ def test_path_shortening_keeps_sibling_directories(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------- CLI
+
+
+def test_api_warnings_print_after_a_silent_cli_run(tmp_path, capsys):
+    src = _peptide_lig(tmp_path / "in.pdb")
+    assert CliRunner().invoke(cli, ["-i", str(src), "-c", "LIG", "-o", str(tmp_path / "a.pdb"), "-v", "0"]).exit_code == 0
+    extract_api([str(src)], "LIG", [str(tmp_path / "b.pdb")])
+    assert "LIG: charge not set with -l" in capsys.readouterr().err
 
 
 def test_version_option_prints_the_version():

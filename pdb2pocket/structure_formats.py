@@ -345,8 +345,12 @@ def _in_sequence_order(records: list[AtomSiteRecord]) -> list[AtomSiteRecord]:
 
     rows = [order[i] for i in slots]
     by_sequence = sorted(rows, key=rank)
+    if by_sequence == rows:
+        return records
     # The count keeps the row order of files that repeat or restart label_seq_id along a chain.
-    if by_sequence == rows or n_peptide_bonds(by_sequence) <= n_peptide_bonds(rows):
+    # Unique numbers win a tie, so that a frame with a broken peptide bond gets the same order.
+    gain = n_peptide_bonds(by_sequence) - n_peptide_bonds(rows)
+    if gain < 0 or (gain == 0 and len({rank(key) for key in rows}) < len(rows)):
         return records
     for i, key in zip(slots, by_sequence):
         order[i] = key
@@ -930,7 +934,7 @@ def normalize_structure_to_pdb(
         records = read_mmcif_atom_sites(source)
         source_format = "mmcif"
         reason = "mmCIF input"
-    elif source.suffix.lower() == ".pdb":
+    else:
         records, _ = read_pdb_atom_sites(source)
         source_format = "pdb"
         model_count = _pdb_model_count(source)
@@ -943,8 +947,6 @@ def normalize_structure_to_pdb(
             reason = "multi-model PDB input"
         else:
             reason = "PDB fixed-column size limit"
-    else:
-        raise ValueError(f"Cannot normalize unsupported structure format: {source}")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="p2r_structure_"))
     internal = tmp_dir / f"{source.stem}.pdb"

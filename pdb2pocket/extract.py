@@ -411,7 +411,8 @@ def load_structure(path: str, name: str) -> PDB.Structure.Structure:
     prepared = prepare_input_structure(Path(path))
     try:
         parser = PDB.PDBParser(QUIET=True, structure_builder=_ExtractStructureBuilder())
-        structure = parser.get_structure(name, str(prepared.geom_path))
+        with Path(prepared.geom_path).open(encoding="utf-8", errors="surrogateescape") as handle:
+            structure = parser.get_structure(name, handle)
         template = prepared.structure_template or coordinate_template_for(prepared.geom_path)
         if template is not None:
             attach_template_metadata(structure, template)
@@ -1567,12 +1568,15 @@ def mark_atoms_to_skip(structure, selected_ids: Set[Tuple], center_ids: Set[Tupl
             c_res = chain_obj.child_dict[c_id[3]]
 
             # N-terminal cap deletion (only for amino acids; skip if PRO/HYP or explicitly kept)
-            if (standard_resname(n_res) in amino_acids) and (standard_resname(n_res) not in PROLINE_RESNAMES) and (n_id not in keep_ncap_ids):
+            # (the methyl H of an ACE cap can be named H1-H3)
+            if (standard_resname(n_res) in amino_acids) and (standard_resname(n_res) not in PROLINE_RESNAMES) and (n_id not in keep_ncap_ids) \
+                    and standard_resname(n_res) != "ACE":
                 add(n_id, {"N", "H", "HN"} | N_TERMINAL_H)
             # C-terminal cap deletion (only for amino acids; skip if explicitly kept, and
-            # for an ACE cap, whose C and O are the cap itself)
+            # for an ACE cap, whose C and O are the cap itself, and an NME cap, whose
+            # methyl carbon can be named C)
             if (standard_resname(c_res) in amino_acids) and (c_id not in keep_ccap_ids) \
-                    and standard_resname(c_res) != "ACE":
+                    and standard_resname(c_res) not in {"ACE", "NME"}:
                 add(c_id, {"C", "O"} | C_TERMINAL_O)
 
             # Isolated stretch – remove CA/HA* (only for amino acids; except PRO/HYP
