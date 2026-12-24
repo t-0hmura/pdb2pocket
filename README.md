@@ -13,6 +13,8 @@ pdb2pocket -i complex.pdb -c 'SAM,GPP,MG' -l 'SAM:1,GPP:-3' -o model.pdb
 
 `-c` names the centers: the substrate, cofactors, metal ions and any residue that must be in the model. `-l` gives the charges of residues that are neither amino acids nor ions. The run writes `model.pdb` and prints the number of atoms, the total charge and the residues it removed or added to fit the atom budget.
 
+> **Note:** The default limit of 300 atoms keeps the model small enough to re-optimize with QM or QM/MM after the MLIP or ML/MM calculation. With a large substrate it can remove first-sphere residues; the log lists them. For calculations with MLIP or ML/MM only, use `--max 500` or `--max 800`, or `--max 1000` if your computing resources allow.
+
 pdb2pocket needs Python 3.11 or later; `pip` also installs NumPy, Biopython and Click.
 
 ## How residues are chosen
