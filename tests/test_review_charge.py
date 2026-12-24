@@ -368,6 +368,50 @@ def test_d_his_with_h_on_both_ring_n_warns(tmp_path, monkeypatch):
     assert not any("HD1 and HE2" in w for w in warnings)
 
 
+_CYS_THIOLATE = [("N", "N", (-0.5, 1.4, 0.0)), ("H", "H", (-1.5, 1.5, 0.0)), ("CA", "C", (0.0, 0.0, 0.0)),
+                 ("HA", "H", (-0.5, -0.4, -0.9)), ("CB", "C", (1.5, -0.4, 0.0)), ("HB2", "H", (1.6, -1.5, 0.0)),
+                 ("HB3", "H", (2.0, 0.0, -0.9)), ("SG", "S", (2.3, 0.2, 1.5)), ("C", "C", (-0.7, -0.5, 1.2)),
+                 ("O", "O", (-1.5, 0.2, 1.8))]
+
+
+def _charge_warnings(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(charge_module, "_echo_warning",
+                        lambda msg, *args: warnings.append(charge_module._format_echo_message(msg, *args)))
+    return warnings
+
+
+@pytest.mark.parametrize("change, warned", [
+    ({}, True),                                        # thiolate on a zinc ion
+    ({"metal": ("HEM", "FE", "FE")}, True),            # on a heme Fe
+    ({"extra": [("HG", "H", (3.5, 0.0, 1.4))]}, False),  # thiol
+    ({"resname": "CYM"}, False),
+    ({"shift": 1.0}, False),                           # 3.3 angstrom from the metal
+    ({"no_h": True}, False),                           # a structure without hydrogens
+])
+def test_cys_without_hg_on_a_metal_warns_and_counts_by_name(tmp_path, monkeypatch, change, warned):
+    warnings = _charge_warnings(monkeypatch)
+    resname = change.get("resname", "CYS")
+    atoms = [a for a in _CYS_THIOLATE + change.get("extra", []) if not (change.get("no_h") and a[1] == "H")]
+    metal_resname, metal, element = change.get("metal", ("ZN", "ZN", "ZN"))
+    rows = [("ATOM", n, resname, "A", 50, "", xyz, el, "") for n, el, xyz in atoms]
+    rows += _het(metal_resname, 90, [(metal, element, (2.3, 0.2, 3.8 + change.get("shift", 0.0)))])
+    summary = _summary(_write_pdb(tmp_path / "c.pdb", rows), "A:50", tmp_path, "c")
+    assert summary["protein_charge"] == (-1.0 if resname == "CYM" else 0.0)
+    message = "[extract] A:50 CYS has no HG and binds a metal; counted 0 by its name (CYM counts -1)."
+    assert (message in warnings) is warned
+
+
+@pytest.mark.parametrize("ligand_charge, unset", [
+    (None, "SAM, GPP"), ("SAM:1", "GPP"), ("SAM:1,GPP:0", None), ("-2", None)])
+def test_ligands_without_a_charge_are_named_in_a_warning(tmp_path, monkeypatch, ligand_charge, unset):
+    warnings = _charge_warnings(monkeypatch)
+    rows = _het("SAM", 1, [("C1", "C", (0.0, 0.0, 0.0))]) + _het("GPP", 2, [("C1", "C", (3.0, 0.0, 0.0))])
+    rows += _het("ZN", 3, [("ZN", "ZN", (0.0, 5.0, 0.0))]) + _het("HOH", 4, [("O", "O", (0.0, 0.0, 5.0))])
+    _summary(_write_pdb(tmp_path / "c.pdb", rows), "SAM,GPP,ZN,A:4", tmp_path, "c", ligand_charge=ligand_charge)
+    assert warnings == ([f"[extract] {unset}: charge not set with -l; counted 0."] if unset else [])
+
+
 # ---------------------------------------------------------------- residue names
 
 def test_long_and_mixed_case_residue_names_are_read_in_full(tmp_path):

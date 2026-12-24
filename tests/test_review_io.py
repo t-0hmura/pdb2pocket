@@ -10,6 +10,7 @@ from Bio.PDB import PDBParser
 from Bio.PDB.MMCIF2Dict import MMCIF2Dict
 from click.testing import CliRunner
 
+from pdb2pocket import __version__
 from pdb2pocket.extract import cli, extract_api
 from pdb2pocket.output import echo, set_base_dir, set_console_gating
 from test_selection_rule import _peptide_rows, _write_rows
@@ -604,6 +605,35 @@ def test_path_shortening_keeps_sibling_directories(tmp_path, capsys):
 
 
 # ---------------------------------------------------------------- CLI
+
+
+def test_version_option_prints_the_version():
+    result = CliRunner().invoke(cli, ["--version"])
+    assert result.exit_code == 0 and result.output == f"pdb2pocket, version {__version__}\n"
+
+
+@pytest.mark.parametrize("args, reason", [
+    (["-i", "in.pdb", "-c", "GPX"], "Error: Residue name 'GPX' not found in complex."),
+    (["-i", "missing.pdb", "-c", "LIG"], "Error: No such file or directory: 'missing.pdb'"),
+])
+def test_input_errors_print_the_reason_without_a_traceback(tmp_path, monkeypatch, args, reason):
+    _peptide_lig(tmp_path / "in.pdb")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
+    assert result.output.rstrip().splitlines()[-1] == reason
+    # -v 3 keeps the exception for a traceback.
+    result = CliRunner().invoke(cli, [*args, "-v", "3"])
+    assert result.exit_code == 1 and isinstance(result.exception, (ValueError, OSError))
+
+
+def test_max_and_min_are_short_names_of_max_atoms_and_min_atoms(tmp_path):
+    src = str(_peptide_lig(tmp_path / "in.pdb"))
+    for tag, names in (("long", ("--max-atoms", "--min-atoms")), ("short", ("--max", "--min"))):
+        result = CliRunner().invoke(cli, ["-i", src, "-c", "LIG", "-o", str(tmp_path / f"{tag}.pdb"),
+                                          names[0], "60", names[1], "40"])
+        assert result.exit_code == 0 and "(range 40-60)" in result.output, result.output
+    assert (tmp_path / "long.pdb").read_text() == (tmp_path / "short.pdb").read_text()
 
 
 def test_help_advanced_prints_with_verbosity_zero():

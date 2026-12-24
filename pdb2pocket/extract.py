@@ -23,7 +23,9 @@ import numpy as np
 from Bio import PDB
 from Bio.PDB import NeighborSearch
 
+from pdb2pocket import __version__
 from pdb2pocket.cli import ExtractCommand, configure_cli
+from pdb2pocket.output import verbose_level
 from pdb2pocket.structure_formats import (
     CIF_SUFFIXES,
     attach_template_metadata,
@@ -167,7 +169,7 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     ),
 )
 @click.option(
-    "--max-atoms",
+    "--max-atoms", "--max",
     type=click.IntRange(min=1), default=300, show_default=True,
     help=(
         "Largest model (all atoms, cap hydrogens included) for --selection rule. Above it, "
@@ -178,7 +180,7 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     ),
 )
 @click.option(
-    "--min-atoms",
+    "--min-atoms", "--min",
     type=click.IntRange(min=0), default=0, show_default=True,
     help=(
         "Smallest model for --selection rule. Below it, hydrogen-bond partners (3.2 angstrom) of the "
@@ -246,6 +248,7 @@ _MAX_BOUNDARY_BOND_DISTANCE = _BOUNDARY_BOND_SCALE * 2.0 * max(
     show_default=True,
     help="Write result.json next to the output PDB.",
 )
+@click.version_option(__version__, prog_name="pdb2pocket")
 @click.pass_context
 def cli(
     ctx: click.Context,
@@ -306,7 +309,12 @@ def cli(
         ligand_charge=ligand_charge,
         verbose=True,  # Retained API field; output follows the global -v gate.
     )
-    result = extract(ns, api=out_json)
+    try:
+        result = extract(ns, api=out_json)
+    except (ValueError, OSError, RuntimeError) as exc:
+        if verbose_level() >= 3:
+            raise  # -v 3 keeps the traceback
+        raise click.ClickException(_error_text(exc)) from exc
 
     if out_json and result is not None:
         from pathlib import Path as _Path
@@ -342,6 +350,13 @@ def cli(
         }
         write_result_json(out_dir, result_data, command="extract")
     echo(format_elapsed("[time] Elapsed Time for Extract", time_start))
+
+
+def _error_text(exc: Exception) -> str:
+    """The reason of a failed run in one line (``No such file or directory: 'x.pdb'``)."""
+    if isinstance(exc, OSError) and exc.strerror and exc.filename is not None:
+        return f"{exc.strerror}: '{exc.filename}'"
+    return str(exc) or type(exc).__name__
 
 
 def _check_selection_options(ctx: click.Context, selection: str, max_atoms: int, min_atoms: int) -> None:

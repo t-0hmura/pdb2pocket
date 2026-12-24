@@ -7,7 +7,7 @@ pdb2pocket cuts an active-site model out of a protein–substrate complex in PDB
 ## Quick start
 
 ```bash
-pip install git+https://github.com/t-0hmura/pdb2pocket.git
+pip install pdb2pocket
 pdb2pocket -i complex.pdb -c 'SAM,GPP,MG' -l 'SAM:1,GPP:-3' -o model.pdb
 ```
 
@@ -68,7 +68,7 @@ One list can mix these forms, for example `'SAM,A:123'`. A token that is both a 
 
 ## Charge
 
-Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions their formal charge, and every other residue 0 unless `-l` sets it. `-l -2` spreads a total charge over the residues that are neither amino acids nor ions (over the centers among them when there are any); `-l 'GPP:-3,SAM:1'` sets each residue name. `--modified-residue 'SEP:-2,HD1'` treats the named residues as amino acids, with the given charge or 0. A residue named HIS, HID, HIE or DHI with H on both ring N (HD1 and HE2) counts 0 by its name, with a warning; HIP counts +1, and `--modified-residue 'DHI:1'` counts DHI as +1. The charge is summed on the first input.
+Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions their formal charge, and every other residue 0, with a warning, unless `-l` sets it. `-l -2` spreads a total charge over the residues that are neither amino acids nor ions (over the centers among them when there are any); `-l 'GPP:-3,SAM:1'` sets each residue name. `--modified-residue 'SEP:-2,HD1'` treats the named residues as amino acids, with the given charge or 0. A residue named HIS, HID, HIE or DHI with H on both ring N (HD1 and HE2) counts 0 by its name, with a warning; HIP counts +1, and `--modified-residue 'DHI:1'` counts DHI as +1. A CYS without HG that binds a metal counts 0 by its name, with a warning; CYM counts −1. The charge is summed on the first input.
 
 ## Options
 
@@ -78,8 +78,8 @@ Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions
 | `-c`, `--center` | required | Centers (see [Centers](#centers)) |
 | `-o`, `--output` | `model.pdb` (one input), `model_<input name>.pdb` (several) | Output path(s); `.cif` or `.mmcif` writes mmCIF |
 | `--selection` | `rule` | `rule` or `radius` |
-| `--max-atoms` | `300` | Largest model, cap hydrogens included (`rule`) |
-| `--min-atoms` | `0` | Smallest model (`rule`) |
+| `--max-atoms`, `--max` | `300` | Largest model, cap hydrogens included (`rule`) |
+| `--min-atoms`, `--min` | `0` | Smallest model (`rule`) |
 | `-r`, `--radius` | `2.6` | Cutoff in Å around center atoms (`radius`) |
 | `--radius-het2het` | `0` (off) | Cutoff in Å between atoms other than C and H (`radius`) |
 | `--exclude-backbone` | off | Remove the main chain of amino acids (`radius`) |

@@ -45,6 +45,7 @@ PRIMARY_HELP_OPTIONS = frozenset(
         "-l",
         "--ligand-charge",
         "--help-advanced",
+        "--version",
     }
 )
 

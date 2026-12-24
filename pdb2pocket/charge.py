@@ -25,6 +25,12 @@ from pdb2pocket.residue_data import (
 )
 from pdb2pocket.structure_formats import residue_auth_identity
 
+_METAL_SG_CUTOFF = 2.8  # Å, SG to a metal that it coordinates
+_NOT_METAL_ELEMENTS = frozenset({
+    "", "X", "H", "D", "HE", "B", "C", "N", "O", "F", "NE", "SI", "P", "S", "CL", "AR",
+    "AS", "SE", "BR", "KR", "TE", "I", "XE", "AT", "RN",
+})
+
 
 def _format_echo_message(msg: str, *args: Any) -> str:
     if not args:
@@ -98,6 +104,17 @@ def _has_n_terminal_hydrogens(resname: str, atom_names: Set[str]) -> bool:
     if resname in {"PRO", "HYP", "DPR"}:
         return max(count, len({"HN1", "HN2"} & atom_names)) >= 2
     return count == 3
+
+
+def _is_metal_bound_thiolate(structure, fid: Tuple) -> bool:
+    """A residue written with hydrogens but no HG whose SG coordinates a metal (ion, heme, cluster)."""
+    res = structure[fid[1]][fid[2]].child_dict[fid[3]]
+    hydrogens = {a.get_name() for a in res if str(a.element or "").strip().upper() in {"H", "D"}}
+    if "SG" not in res or not hydrogens or any(name.startswith(("HG", "DG")) for name in hydrogens):
+        return False
+    sg = res["SG"]
+    return any(str(a.element or "").strip().upper() not in _NOT_METAL_ELEMENTS and a - sg <= _METAL_SG_CUTOFF
+               for a in structure[fid[1]].get_atoms())
 
 
 # ---- helper for parsing --ligand-charge (number or 'RES:Q' mapping) ----
@@ -273,6 +290,10 @@ def compute_charge_summary(structure,
                     "[extract] %s has HD1 and HE2; counted 0 by its name (%s counts +1).",
                     _fmt_fid(structure, fid),
                     "--modified-residue 'DHI:1'" if rn == "DHI" else "HIP")
+            elif rn == "CYS" and q == 0 and fid not in neutral_ids and _is_metal_bound_thiolate(structure, fid):
+                _echo_warning(
+                    "[extract] %s has no HG and binds a metal; counted 0 by its name (CYM counts -1).",
+                    _fmt_fid(structure, fid))
             # Terminal-cap charge: a residue at a true chain terminus whose
             # terminal cap is KEPT (keep_ncap_ids / keep_ccap_ids from the
             # truncation logic) carries an ionized-terminus formal charge that
@@ -311,6 +332,7 @@ def compute_charge_summary(structure,
 
     # Apply --ligand-charge if provided
     total_spec, mapping_spec = _parse_ligand_charge_option(ligand_charge)
+    charged_fids: Set[Tuple] = set()  # residues whose charge -l sets
 
     if total_spec is not None:
         # Distribute total across unknown substrate if present, else across all unknowns
@@ -319,6 +341,7 @@ def compute_charge_summary(structure,
             per_res_val = float(total_spec) / float(len(targets))
             for fid in targets:
                 per_map[fid] = per_res_val
+            charged_fids.update(targets)
             # recompute totals
             total = sum(per_map.values())
         else:
@@ -334,6 +357,7 @@ def compute_charge_summary(structure,
             rn = _residue_name(res)
             if rn in mapping_spec:
                 per_map[fid] = float(mapping_spec[rn])
+                charged_fids.add(fid)
                 matched_resnames.add(rn)
         # The Colab charge editor shows locked, authoritative ion charges in
         # the generated -l mapping so the complete charge choice is visible.
@@ -360,6 +384,12 @@ def compute_charge_summary(structure,
             )
         # recompute totals
         total = sum(per_map.values())
+
+    unset_names = dict.fromkeys(
+        _residue_name(structure[fid[1]][fid[2]].child_dict[fid[3]])
+        for fid in unknown_fids if fid not in charged_fids)
+    if unset_names:
+        _echo_warning("[extract] %s: charge not set with -l; counted 0.", ", ".join(unset_names))
 
     # Net ligand and ion charges
     ligand_total = sum(per_map[fid] for fid in unknown_fids)
