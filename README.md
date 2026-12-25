@@ -13,7 +13,7 @@ pdb2pocket -i complex.pdb -c 'SAM,GPP,MG' -l 'SAM:1,GPP:-3' -o model.pdb
 
 `-c` names the centers: the substrate, cofactors, metal ions and any residue that must be in the model. `-l` gives the charges of residues that are neither amino acids nor ions. The run writes `model.pdb` and prints the number of atoms, the total charge and the residues it removed or added to fit the atom budget.
 
-> **Note:** The default limit of 300 atoms keeps the model small enough to re-optimize with QM or QM/MM after the MLIP or ML/MM calculation. With a large substrate it can remove first-sphere residues; the log lists them. For calculations with MLIP or ML/MM only, use `--max 500` or `--max 800`, or `--max 1000` if your computing resources allow.
+> **Note:** The default 300-atom limit keeps the model small enough for QM or QM/MM re-optimization after an MLIP or ML/MM calculation. With a large substrate, this limit can remove first-sphere residues (listed in the log). For MLIP- or ML/MM-only calculations, increase it to `--max 500` or `--max 800` (or `--max 1000` if computing resources allow).
 
 pdb2pocket needs Python 3.11 or later; `pip` also installs NumPy, Biopython and Click.
 
@@ -70,7 +70,7 @@ One list can mix these forms, for example `'SAM,A:123'`. A token that is both a 
 
 ## Charge
 
-Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions their formal charge, and every other residue 0, with a warning, unless `-l` sets it. `-l -2` spreads a total charge over the residues that are neither amino acids nor ions (over the centers among them when there are any); `-l 'GPP:-3,SAM:1'` sets each residue name. `--modified-residue 'SEP:-2,HD1'` treats the named residues as amino acids, with the given charge or 0. A residue named HIS, HID, HIE or DHI with H on both ring N (HD1 and HE2) counts 0 by its name, with a warning; HIP counts +1, and `--modified-residue 'DHI:1'` counts DHI as +1. A CYS without HG that binds a metal counts 0 by its name, with a warning; CYM counts −1. The charge is summed on the first input.
+Amino acids take their usual charges (e.g., ASP −1, LYS +1, HIP +1), ions their formal charges, and all other residues default to 0 with a warning unless `-l` sets them. A total charge such as `-l -2` is distributed over the residues that are neither amino acids nor ions (over the centers among them, if any), whereas `-l 'GPP:-3,SAM:1'` assigns charges by residue name. `--modified-residue 'SEP:-2,HD1'` treats the listed residues as amino acids with the given charges (0 when omitted). A residue named HIS, HID, HIE or DHI with hydrogens on both ring nitrogens (HD1 and HE2) counts as 0 by its name, with a warning; HIP counts as +1, and `--modified-residue 'DHI:1'` sets DHI to +1. A metal-binding CYS without HG counts as 0 by its name, with a warning; CYM counts as −1. The charge is summed over the first input.
 
 ## Options
 
@@ -80,8 +80,8 @@ Amino acids take their usual charge (for example ASP −1, LYS +1, HIP +1), ions
 | `-c`, `--center` | required | Centers (see [Centers](#centers)) |
 | `-o`, `--output` | `model.pdb` (one input), `model_<input name>.pdb` (several) | Output path(s); `.cif` or `.mmcif` writes mmCIF |
 | `--selection` | `rule` | `rule` or `radius` |
-| `--max-atoms`, `--max` | `300` | Largest model, cap hydrogens included (`rule`) |
-| `--min-atoms`, `--min` | `0` | Smallest model (`rule`) |
+| `--max-atoms`, `--max` | `300` | Maximum atoms in the model, including cap hydrogens (`rule`) |
+| `--min-atoms`, `--min` | `0` | Minimum atoms in the model (`rule`) |
 | `-r`, `--radius` | `2.6` | Cutoff in Å around center atoms (`radius`) |
 | `--radius-het2het` | `0` (off) | Cutoff in Å between atoms other than C and H (`radius`) |
 | `--exclude-backbone` | off | Remove the main chain of amino acids (`radius`) |
